@@ -79,11 +79,19 @@ function findValidEntryUrl(entries: unknown[], origin: URL): string | undefined 
 
 export class DshUpstreamResolver {
   private cached: { originHref: string; cookie: string | null; mintedAt: number } | null = null;
+  private ctx?: CordisLike;
 
   constructor(
-    private readonly ctx?: CordisLike,
+    ctx?: CordisLike,
     private readonly explicitUpstreamUrl?: string,
-  ) {}
+  ) {
+    this.ctx = ctx;
+  }
+
+  bindContext(ctx: CordisLike): void {
+    this.ctx = ctx;
+    this.cached = null;
+  }
 
   invalidate(): void {
     this.cached = null;

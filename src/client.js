@@ -7,7 +7,7 @@ window.__ModuleLoader__.load({
     const { useState, useEffect, useCallback } = React;
 
     const NS = 'settings.remoteMirror';
-    const API_BASE = 'plugins/dsh-remote-mirror/api';
+    const API_BASE = '/plugins/dsh-remote-mirror/api';
 
     const DICT = {
       zh: {

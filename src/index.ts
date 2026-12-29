@@ -6,7 +6,6 @@ import { DshUpstreamResolver } from './gateway/dsh-upstream.js';
 import { RemoteMirrorGateway } from './gateway/server.js';
 
 export const name = '@wysl/dsh-remote-mirror';
-export const inject = { optional: ['webServer', 'connection', 'logger'] };
 
 const API_PREFIX = '/plugins/dsh-remote-mirror/api';
 
@@ -18,9 +17,10 @@ interface CordisContextLike {
       kind: 'prefix' | 'exact';
       path: string;
       auth?: 'required' | 'optional' | 'none';
-      handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>;
+      handler: (req: IncomingMessage, res: ServerResponse, peer?: { principal?: { kind?: string } }) => void | Promise<void>;
     }) => () => void;
   };
+  inject?: (deps: string[], callback: (subCtx: CordisContextLike) => void) => void;
   on?: (event: string, listener: () => void | Promise<void>) => void;
   effect?: (fn: () => (() => void) | void, label?: string) => void;
   get?: (name: string, strict?: boolean) => unknown;
@@ -112,142 +112,158 @@ export function apply(ctx: CordisContextLike, rawConfig: Record<string, unknown>
 
   void startGateway();
 
-  // Register DSH desktop management API on the internal loopback webServer
-  const webServer = ctx.webServer;
-  if (webServer && typeof webServer.register === 'function') {
-    const dispose = webServer.register({
-      kind: 'prefix',
-      path: API_PREFIX,
-      auth: 'required',
-      handler: async (req, res) => {
-        const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
-        const subPath = reqUrl.pathname.startsWith(API_PREFIX)
-          ? reqUrl.pathname.slice(API_PREFIX.length) || '/'
-          : reqUrl.pathname;
+  // Register DSH desktop management API once webServer service is ready (never block plugin startup)
+  const registerControlApi = (webCtx: CordisContextLike) => {
+    const webServer = webCtx.webServer;
+    if (!webServer || typeof webServer.register !== 'function') return;
 
-        try {
-          if (req.method === 'GET' && subPath === '/status') {
-            sendJson(res, 200, {
-              ok: true,
-              status: gateway.getStatus(),
-              config: {
-                enabled: config.enabled,
-                bindHost: config.bindHost,
-                port: config.port,
-                tlsMode: config.tlsMode,
-                tlsCertPath: config.tlsCertPath || '',
-                tlsKeyPath: config.tlsKeyPath || '',
-                tlsCaPath: config.tlsCaPath || '',
-                publicUrl: config.publicUrl || '',
-                allowedDomains: config.allowedDomains,
-                allowedIps: config.allowedIps,
-                trustProxy: config.trustProxy,
-                desktopViewportWidth: config.desktopViewportWidth,
-                sessionTtlDays: config.sessionTtlDays,
-              },
-              sessions: authStore.listSessions(),
-            });
+    // Bind the resolved webCtx so upstream auto-discovery sees webServer.getOrigin() immediately
+    upstream.bindContext(webCtx);
+
+    const registerRoute = () =>
+      webServer.register!({
+        kind: 'prefix',
+        path: API_PREFIX,
+        handler: async (req, res, peer) => {
+          if (peer && peer.principal?.kind !== 'owner') {
+            sendJson(res, 403, { ok: false, error: '需要已登录的 DSH 所有者会话' });
             return;
           }
+          const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+          const subPath = reqUrl.pathname.startsWith(API_PREFIX)
+            ? reqUrl.pathname.slice(API_PREFIX.length) || '/'
+            : reqUrl.pathname;
 
-          if (req.method === 'POST' && subPath === '/auth/password') {
-            const body = await readBody(req);
-            const password = typeof body.password === 'string' ? body.password : '';
-            authStore.setPassword(password);
-            sendJson(res, 200, { ok: true, configured: authStore.isConfigured() });
-            return;
-          }
-
-          if (req.method === 'POST' && subPath === '/auth/totp/setup') {
-            const body = await readBody(req);
-            const label = typeof body.label === 'string' && body.label.trim() ? body.label.trim() : 'DSH-PC';
-            const setup = authStore.setupTotp(label);
-            const qrDataUrl = await QRCode.toDataURL(setup.uri, { width: 240, margin: 1 });
-            sendJson(res, 200, { ok: true, secret: setup.secret, uri: setup.uri, qrDataUrl });
-            return;
-          }
-
-          if (req.method === 'POST' && subPath === '/auth/totp/enable') {
-            const body = await readBody(req);
-            const code = typeof body.code === 'string' ? body.code : '';
-            const enabled = authStore.enableTotp(code);
-            if (!enabled) {
-              sendJson(res, 400, { ok: false, error: '动态验证码校验失败，请确认手机时间与密钥一致。' });
+          try {
+            if (req.method === 'GET' && subPath === '/status') {
+              sendJson(res, 200, {
+                ok: true,
+                status: gateway.getStatus(),
+                config: {
+                  enabled: config.enabled,
+                  bindHost: config.bindHost,
+                  port: config.port,
+                  tlsMode: config.tlsMode,
+                  tlsCertPath: config.tlsCertPath || '',
+                  tlsKeyPath: config.tlsKeyPath || '',
+                  tlsCaPath: config.tlsCaPath || '',
+                  publicUrl: config.publicUrl || '',
+                  allowedDomains: config.allowedDomains,
+                  allowedIps: config.allowedIps,
+                  trustProxy: config.trustProxy,
+                  desktopViewportWidth: config.desktopViewportWidth,
+                  sessionTtlDays: config.sessionTtlDays,
+                },
+                sessions: authStore.listSessions(),
+              });
               return;
             }
-            sendJson(res, 200, { ok: true, totpEnabled: true });
-            return;
-          }
 
-          if (req.method === 'POST' && subPath === '/auth/totp/disable') {
-            authStore.disableTotp();
-            sendJson(res, 200, { ok: true, totpEnabled: false });
-            return;
-          }
-
-          if (req.method === 'POST' && subPath === '/auth/pair') {
-            if (!authStore.isConfigured()) {
-              sendJson(res, 400, { ok: false, error: '请先设置管理员密码完成初始化认证，再生成配对二维码。' });
+            if (req.method === 'POST' && subPath === '/auth/password') {
+              const body = await readBody(req);
+              const password = typeof body.password === 'string' ? body.password : '';
+              authStore.setPassword(password);
+              sendJson(res, 200, { ok: true, configured: authStore.isConfigured() });
               return;
             }
-            const body = await readBody(req);
-            const label = typeof body.label === 'string' && body.label.trim() ? body.label.trim() : 'iPhone';
-            const ticket = authStore.createPairingTicket(label);
-            const status = gateway.getStatus();
-            const baseUrl =
-              (typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim().replace(/\/+$/, '') : '') ||
-              status.publicUrls[0] ||
-              `${status.protocol}://127.0.0.1:${status.port}`;
-            const pairUrl = `${baseUrl}/__auth/pair?t=${encodeURIComponent(ticket.token)}`;
-            const qrDataUrl = await QRCode.toDataURL(pairUrl, { width: 260, margin: 1 });
-            sendJson(res, 200, {
-              ok: true,
-              pin: ticket.pin,
-              pairUrl,
-              qrDataUrl,
-              expiresAt: ticket.expiresAt,
-            });
-            return;
-          }
 
-          if (req.method === 'POST' && subPath === '/sessions/revoke') {
-            const body = await readBody(req);
-            const id = typeof body.id === 'string' ? body.id : '';
-            const removed = authStore.revokeSession(id);
-            sendJson(res, 200, { ok: true, removed, sessions: authStore.listSessions() });
-            return;
-          }
-
-          if (req.method === 'POST' && subPath === '/sessions/revoke-all') {
-            const count = authStore.revokeAllSessions();
-            sendJson(res, 200, { ok: true, count, sessions: [] });
-            return;
-          }
-
-          if (req.method === 'POST' && subPath === '/config') {
-            const body = await readBody(req);
-            config = normalizeConfig({ ...config, ...body });
-            gateway.updateConfig(config);
-            await gateway.stop();
-            if (config.enabled) {
-              await gateway.start();
+            if (req.method === 'POST' && subPath === '/auth/totp/setup') {
+              const body = await readBody(req);
+              const label = typeof body.label === 'string' && body.label.trim() ? body.label.trim() : 'DSH-PC';
+              const setup = authStore.setupTotp(label);
+              const qrDataUrl = await QRCode.toDataURL(setup.uri, { width: 240, margin: 1 });
+              sendJson(res, 200, { ok: true, secret: setup.secret, uri: setup.uri, qrDataUrl });
+              return;
             }
-            sendJson(res, 200, { ok: true, status: gateway.getStatus() });
-            return;
+
+            if (req.method === 'POST' && subPath === '/auth/totp/enable') {
+              const body = await readBody(req);
+              const code = typeof body.code === 'string' ? body.code : '';
+              const enabled = authStore.enableTotp(code);
+              if (!enabled) {
+                sendJson(res, 400, { ok: false, error: '动态验证码校验失败，请确认手机时间与密钥一致。' });
+                return;
+              }
+              sendJson(res, 200, { ok: true, totpEnabled: true });
+              return;
+            }
+
+            if (req.method === 'POST' && subPath === '/auth/totp/disable') {
+              authStore.disableTotp();
+              sendJson(res, 200, { ok: true, totpEnabled: false });
+              return;
+            }
+
+            if (req.method === 'POST' && subPath === '/auth/pair') {
+              if (!authStore.isConfigured()) {
+                sendJson(res, 400, { ok: false, error: '请先设置管理员密码完成初始化认证，再生成配对二维码。' });
+                return;
+              }
+              const body = await readBody(req);
+              const label = typeof body.label === 'string' && body.label.trim() ? body.label.trim() : 'iPhone';
+              const ticket = authStore.createPairingTicket(label);
+              const status = gateway.getStatus();
+              const baseUrl =
+                (typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim().replace(/\/+$/, '') : '') ||
+                status.publicUrls[0] ||
+                `${status.protocol}://127.0.0.1:${status.port}`;
+              const pairUrl = `${baseUrl}/__auth/pair?t=${encodeURIComponent(ticket.token)}`;
+              const qrDataUrl = await QRCode.toDataURL(pairUrl, { width: 260, margin: 1 });
+              sendJson(res, 200, {
+                ok: true,
+                pin: ticket.pin,
+                pairUrl,
+                qrDataUrl,
+                expiresAt: ticket.expiresAt,
+              });
+              return;
+            }
+
+            if (req.method === 'POST' && subPath === '/sessions/revoke') {
+              const body = await readBody(req);
+              const id = typeof body.id === 'string' ? body.id : '';
+              const removed = authStore.revokeSession(id);
+              sendJson(res, 200, { ok: true, removed, sessions: authStore.listSessions() });
+              return;
+            }
+
+            if (req.method === 'POST' && subPath === '/sessions/revoke-all') {
+              const count = authStore.revokeAllSessions();
+              sendJson(res, 200, { ok: true, count, sessions: [] });
+              return;
+            }
+
+            if (req.method === 'POST' && subPath === '/config') {
+              const body = await readBody(req);
+              config = normalizeConfig({ ...config, ...body });
+              gateway.updateConfig(config);
+              await gateway.stop();
+              if (config.enabled) {
+                await gateway.start();
+              }
+              sendJson(res, 200, { ok: true, status: gateway.getStatus() });
+              return;
+            }
+
+            sendJson(res, 404, { ok: false, error: 'Not found' });
+          } catch (err) {
+            sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
           }
+        },
+      });
 
-          sendJson(res, 404, { ok: false, error: 'Not found' });
-        } catch (err) {
-          sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
-        }
-      },
-    });
-
-    if (typeof ctx.effect === 'function') {
-      ctx.effect(() => dispose, 'dsh-remote-mirror: control API');
-    } else if (typeof ctx.on === 'function') {
-      ctx.on('dispose', dispose);
+    if (typeof webCtx.effect === 'function') {
+      webCtx.effect(registerRoute, 'dsh-remote-mirror: control API');
+    } else {
+      const dispose = registerRoute();
+      if (typeof webCtx.on === 'function') webCtx.on('dispose', dispose);
     }
+  };
+
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['webServer'], registerControlApi);
+  } else if (ctx.webServer) {
+    registerControlApi(ctx);
   }
 
   if (typeof ctx.on === 'function') {

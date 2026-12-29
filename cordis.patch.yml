@@ -3,8 +3,6 @@
 - insert:
     - id: dsh-remote-mirror
       name: '@wysl/dsh-remote-mirror'
-      inject:
-        - webServer
       config:
         enabled: true
         bindHost: 0.0.0.0
