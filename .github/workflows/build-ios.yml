@@ -1,13 +1,52 @@
-name: Build iOS Shell (iOS 26/27)
+name: Build & Release (DSH Plugin + iOS 26/27 IPA)
 
 on:
   workflow_dispatch:
   push:
-    paths:
-      - 'ios/**'
-      - '.github/workflows/build-ios.yml'
+    branches:
+      - main
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
 
 jobs:
+  build-plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install, Typecheck, Build & Test
+        run: |
+          pnpm install --no-frozen-lockfile
+          pnpm typecheck
+          pnpm build
+          pnpm test
+
+      - name: Pack DSH Plugin Tarball
+        run: |
+          mkdir -p release-assets
+          pnpm pack --pack-destination release-assets
+
+      - name: Upload Plugin Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dsh-remote-mirror-plugin
+          path: release-assets/*.tgz
+
   build-ios:
     runs-on: macos-latest
     steps:
@@ -47,3 +86,46 @@ jobs:
         with:
           name: DshRemoteMirror-unsigned-ipa
           path: ios/build/DshRemoteMirror-unsigned.ipa
+
+  release:
+    needs: [build-plugin, build-ios]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download Plugin Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dsh-remote-mirror-plugin
+          path: dist-release
+
+      - name: Download iOS IPA Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: DshRemoteMirror-unsigned-ipa
+          path: dist-release
+
+      - name: Determine Release Tag
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            VER=$(node -p "require('./package.json').version")
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-release/* --clobber
+          else
+            gh release create "$TAG" dist-release/* \
+              --title "DSH Remote Mirror ${TAG}" \
+              --notes "Automated build containing the compiled DSH plugin package (.tgz) and iOS 26/27 unsigned shell (.ipa)."
+          fi
