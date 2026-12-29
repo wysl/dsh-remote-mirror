@@ -1,0 +1,19 @@
+# @wysl/dsh-remote-mirror — DSH bundle patch
+# Single-port authenticated reverse-proxy remote mirror for DeepSeek Harness.
+- insert:
+    - id: dsh-remote-mirror
+      name: '@wysl/dsh-remote-mirror'
+      inject:
+        - webServer
+      config:
+        enabled: true
+        bindHost: 0.0.0.0
+        port: 8787
+        tlsMode: self-signed
+        allowHttpOnLan: false
+        trustProxy: true
+        desktopViewportWidth: 1366
+        requireTotp: false
+        allowedHosts: []
+        allowedDomains: []
+        allowedIps: []

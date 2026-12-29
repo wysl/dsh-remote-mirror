@@ -1,0 +1,314 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import {
+  buildTotpUri,
+  generateTotpSecret,
+  hashPassword,
+  randomPin,
+  randomToken,
+  sha256Hex,
+  signValue,
+  verifyPassword,
+  verifySignedValue,
+  verifyTotp,
+} from './crypto.js';
+import type { DeviceSession, PairingTicket, PersistedAuthState } from '../types.js';
+
+export const DEFAULT_DATA_DIR = join(homedir(), '.dsh', 'dsh-remote-mirror');
+const MAX_FAILED_ATTEMPTS = 6;
+const LOCKOUT_WINDOW_MS = 10 * 60 * 1000;
+const PAIRING_TTL_MS = 5 * 60 * 1000;
+
+interface RateEntry {
+  failures: number;
+  firstFailedAt: number;
+  lockedUntil: number;
+}
+
+export class AuthStore {
+  private readonly filePath: string;
+  private state: PersistedAuthState;
+  private readonly pairingTickets = new Map<string, PairingTicket>();
+  private readonly rateLimits = new Map<string, RateEntry>();
+
+  constructor(dataDir = DEFAULT_DATA_DIR) {
+    this.filePath = join(dataDir, 'auth-state.json');
+    this.state = this.load();
+  }
+
+  private load(): PersistedAuthState {
+    if (existsSync(this.filePath)) {
+      try {
+        const raw = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<PersistedAuthState>;
+        if (raw && raw.schemaVersion === 1 && typeof raw.cookieSecret === 'string') {
+          return {
+            schemaVersion: 1,
+            cookieSecret: raw.cookieSecret,
+            passwordHash: typeof raw.passwordHash === 'string' ? raw.passwordHash : null,
+            totpEnabled: raw.totpEnabled === true,
+            totpSecret: typeof raw.totpSecret === 'string' ? raw.totpSecret : null,
+            sessions: Array.isArray(raw.sessions) ? raw.sessions : [],
+            updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
+          };
+        }
+      } catch {
+        // Fall through to clean initialization if corrupted
+      }
+    }
+    const fresh: PersistedAuthState = {
+      schemaVersion: 1,
+      cookieSecret: randomToken(32),
+      passwordHash: null,
+      totpEnabled: false,
+      totpSecret: null,
+      sessions: [],
+      updatedAt: Date.now(),
+    };
+    this.save(fresh);
+    return fresh;
+  }
+
+  private save(next: PersistedAuthState = this.state): void {
+    next.updatedAt = Date.now();
+    mkdirSync(dirname(this.filePath), { recursive: true });
+    const tmp = `${this.filePath}.tmp`;
+    writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600, encoding: 'utf8' });
+    renameSync(tmp, this.filePath);
+  }
+
+  isConfigured(): boolean {
+    return typeof this.state.passwordHash === 'string' && this.state.passwordHash.length > 0;
+  }
+
+  isTotpEnabled(): boolean {
+    return this.state.totpEnabled && Boolean(this.state.totpSecret);
+  }
+
+  setPassword(newPassword: string): void {
+    if (typeof newPassword !== 'string' || newPassword.length < 8) {
+      throw new Error('Password must be at least 8 characters long.');
+    }
+    this.state.passwordHash = hashPassword(newPassword);
+    this.save();
+  }
+
+  setupTotp(accountLabel = 'DSH-PC'): { secret: string; uri: string } {
+    const secret = generateTotpSecret();
+    this.state.totpSecret = secret;
+    this.state.totpEnabled = false;
+    this.save();
+    return { secret, uri: buildTotpUri(secret, accountLabel) };
+  }
+
+  enableTotp(code: string): boolean {
+    if (!this.state.totpSecret) return false;
+    if (!verifyTotp(this.state.totpSecret, code)) return false;
+    this.state.totpEnabled = true;
+    this.save();
+    return true;
+  }
+
+  disableTotp(): void {
+    this.state.totpEnabled = false;
+    this.state.totpSecret = null;
+    this.save();
+  }
+
+  checkRateLimit(clientKey: string): { allowed: boolean; retryAfterSec: number } {
+    const now = Date.now();
+    const entry = this.rateLimits.get(clientKey);
+    if (!entry) return { allowed: true, retryAfterSec: 0 };
+    if (entry.lockedUntil > now) {
+      return { allowed: false, retryAfterSec: Math.ceil((entry.lockedUntil - now) / 1000) };
+    }
+    if (now - entry.firstFailedAt > LOCKOUT_WINDOW_MS) {
+      this.rateLimits.delete(clientKey);
+    }
+    return { allowed: true, retryAfterSec: 0 };
+  }
+
+  recordFailure(clientKey: string): void {
+    const now = Date.now();
+    const existing = this.rateLimits.get(clientKey);
+    if (!existing || now - existing.firstFailedAt > LOCKOUT_WINDOW_MS) {
+      this.rateLimits.set(clientKey, { failures: 1, firstFailedAt: now, lockedUntil: 0 });
+      return;
+    }
+    existing.failures += 1;
+    if (existing.failures >= MAX_FAILED_ATTEMPTS) {
+      const backoffSec = Math.min(900, 30 * 2 ** (existing.failures - MAX_FAILED_ATTEMPTS));
+      existing.lockedUntil = now + backoffSec * 1000;
+    }
+  }
+
+  clearFailures(clientKey: string): void {
+    this.rateLimits.delete(clientKey);
+  }
+
+  verifyCredentials(password: string, totpCode?: string): { ok: boolean; reason?: string } {
+    if (!this.state.passwordHash) {
+      return { ok: false, reason: 'AUTH_NOT_CONFIGURED' };
+    }
+    if (!verifyPassword(password, this.state.passwordHash)) {
+      return { ok: false, reason: 'INVALID_PASSWORD' };
+    }
+    if (this.isTotpEnabled()) {
+      if (!totpCode || !this.state.totpSecret || !verifyTotp(this.state.totpSecret, totpCode)) {
+        return { ok: false, reason: 'INVALID_TOTP' };
+      }
+    }
+    return { ok: true };
+  }
+
+  createPairingTicket(label = 'iPhone'): { id: string; pin: string; token: string; expiresAt: number } {
+    this.prunePairingTickets();
+    const id = randomToken(8);
+    const pin = randomPin(6);
+    const token = randomToken(24);
+    const now = Date.now();
+    const ticket: PairingTicket = {
+      id,
+      pin,
+      tokenHash: sha256Hex(token),
+      label: label.slice(0, 60) || 'Mobile Device',
+      createdAt: now,
+      expiresAt: now + PAIRING_TTL_MS,
+      used: false,
+    };
+    this.pairingTickets.set(id, ticket);
+    return { id, pin, token, expiresAt: ticket.expiresAt };
+  }
+
+  redeemPairingTicket(params: {
+    token?: string;
+    pin?: string;
+    userAgent: string;
+    ip: string;
+    label?: string;
+    ttlDays: number;
+  }): { cookieValue: string; session: DeviceSession } | null {
+    this.prunePairingTickets();
+    const now = Date.now();
+    let matched: PairingTicket | undefined;
+
+    if (params.token) {
+      const hash = sha256Hex(params.token);
+      for (const ticket of this.pairingTickets.values()) {
+        if (!ticket.used && ticket.expiresAt > now && ticket.tokenHash === hash) {
+          matched = ticket;
+          break;
+        }
+      }
+    } else if (params.pin) {
+      const normalizedPin = params.pin.replace(/\s+/g, '');
+      for (const ticket of this.pairingTickets.values()) {
+        if (!ticket.used && ticket.expiresAt > now && ticket.pin === normalizedPin) {
+          matched = ticket;
+          break;
+        }
+      }
+    }
+
+    if (!matched) return null;
+    matched.used = true;
+    this.pairingTickets.delete(matched.id);
+
+    return this.createSession({
+      label: params.label?.trim() || matched.label,
+      userAgent: params.userAgent,
+      ip: params.ip,
+      ttlDays: params.ttlDays,
+    });
+  }
+
+  createSession(params: {
+    label: string;
+    userAgent: string;
+    ip: string;
+    ttlDays: number;
+  }): { cookieValue: string; session: DeviceSession } {
+    this.pruneExpiredSessions();
+    const now = Date.now();
+    const rawToken = randomToken(32);
+    const session: DeviceSession = {
+      id: randomToken(10),
+      label: params.label.slice(0, 80) || 'Mobile Device',
+      userAgent: params.userAgent.slice(0, 240),
+      ip: params.ip.slice(0, 64),
+      tokenHash: sha256Hex(rawToken),
+      createdAt: now,
+      lastSeenAt: now,
+      expiresAt: now + Math.max(1, params.ttlDays) * 24 * 60 * 60 * 1000,
+    };
+    this.state.sessions.push(session);
+    this.save();
+    return {
+      cookieValue: signValue(`${session.id}:${rawToken}`, this.state.cookieSecret),
+      session,
+    };
+  }
+
+  validateSessionCookie(cookieValue: string | undefined): DeviceSession | null {
+    if (!cookieValue) return null;
+    const unsigned = verifySignedValue(cookieValue, this.state.cookieSecret);
+    if (!unsigned) return null;
+    const sep = unsigned.indexOf(':');
+    if (sep <= 0) return null;
+    const sessionId = unsigned.slice(0, sep);
+    const rawToken = unsigned.slice(sep + 1);
+    const tokenHash = sha256Hex(rawToken);
+    const now = Date.now();
+    const session = this.state.sessions.find((item) => item.id === sessionId && item.tokenHash === tokenHash);
+    if (!session) return null;
+    if (session.expiresAt <= now) {
+      this.revokeSession(session.id);
+      return null;
+    }
+    if (now - session.lastSeenAt > 60_000) {
+      session.lastSeenAt = now;
+      this.save();
+    }
+    return session;
+  }
+
+  listSessions(): Array<Omit<DeviceSession, 'tokenHash'>> {
+    this.pruneExpiredSessions();
+    return this.state.sessions.map(({ tokenHash: _omit, ...rest }) => rest);
+  }
+
+  revokeSession(sessionId: string): boolean {
+    const before = this.state.sessions.length;
+    this.state.sessions = this.state.sessions.filter((item) => item.id !== sessionId);
+    if (this.state.sessions.length !== before) {
+      this.save();
+      return true;
+    }
+    return false;
+  }
+
+  revokeAllSessions(): number {
+    const count = this.state.sessions.length;
+    this.state.sessions = [];
+    this.save();
+    return count;
+  }
+
+  private prunePairingTickets(): void {
+    const now = Date.now();
+    for (const [id, ticket] of this.pairingTickets.entries()) {
+      if (ticket.used || ticket.expiresAt <= now) {
+        this.pairingTickets.delete(id);
+      }
+    }
+  }
+
+  private pruneExpiredSessions(): void {
+    const now = Date.now();
+    const active = this.state.sessions.filter((item) => item.expiresAt > now);
+    if (active.length !== this.state.sessions.length) {
+      this.state.sessions = active;
+      this.save();
+    }
+  }
+}

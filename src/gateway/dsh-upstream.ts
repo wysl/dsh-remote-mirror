@@ -1,0 +1,215 @@
+import type { UpstreamTarget } from '../types.js';
+
+interface CordisLike {
+  get?: (name: string, strict?: boolean) => unknown;
+  emit?: (...args: unknown[]) => void;
+  events?: unknown;
+  root?: CordisLike;
+}
+
+interface LegacyConnectionAuth {
+  authenticatedUrl: (href: string) => string;
+  authorizeIndex: (
+    req: { method: string; url: string; headers: Record<string, string> },
+    res: { writeHead: (status: number, headers?: Record<string, string>) => void; end: () => void },
+  ) => void;
+  requestRejection: (req: { headers: Record<string, string> }) => unknown;
+}
+
+interface EntryConnectionAuth {
+  admit: (req: {
+    headers: Record<string, string>;
+    method: string;
+    url: string;
+    transport: 'http';
+  }) => { rejection?: unknown; peer?: { signal?: { aborted?: boolean } } } | undefined;
+}
+
+interface WebServerLike {
+  getOrigin?: () => string;
+}
+
+function safeGetService(ctx: CordisLike | undefined, name: string): unknown {
+  if (!ctx) return undefined;
+  try {
+    if (typeof ctx.get === 'function') {
+      const svc = ctx.get(name, false);
+      if (svc) return svc;
+    }
+    return (ctx as Record<string, unknown>)[name];
+  } catch {
+    return undefined;
+  }
+}
+
+function extractMintedCookie(headers: Headers): string | undefined {
+  const anyHeaders = headers as Headers & { getSetCookie?: () => string[] };
+  const setCookies =
+    typeof anyHeaders.getSetCookie === 'function'
+      ? anyHeaders.getSetCookie()
+      : headers.get('set-cookie')
+        ? [headers.get('set-cookie') as string]
+        : [];
+  const pairs: string[] = [];
+  for (const headerValue of setCookies) {
+    const [pair = '', ...attrs] = headerValue.split(';');
+    if (attrs.some((attr) => /^\s*max-age\s*=\s*(?:0|-)/i.test(attr))) continue;
+    const eq = pair.indexOf('=');
+    if (eq <= 0) continue;
+    const key = pair.slice(0, eq).trim();
+    const val = pair.slice(eq + 1).trim();
+    if (!key || !val) continue;
+    pairs.push(`${key}=${val}`);
+  }
+  return pairs.length > 0 ? pairs.join('; ') : undefined;
+}
+
+function findValidEntryUrl(entries: unknown[], origin: URL): string | undefined {
+  for (const item of entries) {
+    if (typeof item !== 'string') continue;
+    try {
+      const parsed = new URL(item);
+      if (parsed.origin === origin.origin) return parsed.href;
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return undefined;
+}
+
+export class DshUpstreamResolver {
+  private cached: { originHref: string; cookie: string | null; mintedAt: number } | null = null;
+
+  constructor(
+    private readonly ctx?: CordisLike,
+    private readonly explicitUpstreamUrl?: string,
+  ) {}
+
+  invalidate(): void {
+    this.cached = null;
+  }
+
+  getOriginSync(): URL | null {
+    if (this.explicitUpstreamUrl) {
+      try {
+        return new URL(this.explicitUpstreamUrl);
+      } catch {
+        return null;
+      }
+    }
+    const listener = safeGetService(this.ctx, 'webServer') as WebServerLike | undefined;
+    if (typeof listener?.getOrigin !== 'function') return null;
+    try {
+      const origin = new URL(listener.getOrigin());
+      if (origin.protocol === 'http:' || origin.protocol === 'https:') {
+        return origin;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  async resolve(signal?: AbortSignal): Promise<UpstreamTarget | null> {
+    const origin = this.getOriginSync();
+    if (!origin) return null;
+
+    if (this.explicitUpstreamUrl) {
+      return {
+        origin,
+        cookie: null,
+        isCurrent: () => this.getOriginSync()?.href === origin.href,
+      };
+    }
+
+    if (this.cached && this.cached.originHref === origin.href && Date.now() - this.cached.mintedAt < 30 * 60_000) {
+      return {
+        origin,
+        cookie: this.cached.cookie,
+        isCurrent: () => this.getOriginSync()?.href === origin.href,
+      };
+    }
+
+    const cookie = await this.mintDshCookie(origin, signal);
+    this.cached = { originHref: origin.href, cookie, mintedAt: Date.now() };
+    return {
+      origin,
+      cookie,
+      isCurrent: () => this.getOriginSync()?.href === origin.href,
+    };
+  }
+
+  private async mintDshCookie(origin: URL, signal?: AbortSignal): Promise<string | null> {
+    const listener = safeGetService(this.ctx, 'webServer');
+    const auth = safeGetService(this.ctx, 'connection') as (Partial<LegacyConnectionAuth> & Partial<EntryConnectionAuth>) | undefined;
+    if (!auth) return null;
+
+    // 1. Legacy DSH connection service
+    if (
+      typeof auth.authenticatedUrl === 'function' &&
+      typeof auth.authorizeIndex === 'function' &&
+      typeof auth.requestRejection === 'function'
+    ) {
+      try {
+        const bootstrap = new URL(auth.authenticatedUrl(origin.href));
+        let cookie: string | undefined;
+        auth.authorizeIndex(
+          { method: 'GET', url: '/' + bootstrap.search, headers: { host: origin.host } },
+          {
+            writeHead(status, headers) {
+              if (status === 303 && headers?.['set-cookie']) {
+                cookie = headers['set-cookie'].split(';')[0];
+              }
+            },
+            end() {},
+          },
+        );
+        if (cookie && auth.requestRejection({ headers: { host: origin.host, cookie } }) === undefined) {
+          return cookie;
+        }
+      } catch {
+        // Fall through to modern entry-url path
+      }
+    }
+
+    // 2. Modern DSH webserver/entry-url + admit()
+    if (typeof auth.admit === 'function' && listener) {
+      const entries: unknown[] = [];
+      try {
+        this.ctx?.emit?.(listener, 'webserver/entry-url', origin.href, entries);
+      } catch {
+        // ignore
+      }
+      if (entries.length === 0 && this.ctx?.root && this.ctx.root.events !== this.ctx.events) {
+        try {
+          this.ctx.root.emit?.(listener, 'webserver/entry-url', origin.href, entries);
+        } catch {
+          // ignore
+        }
+      }
+      const entryUrl = findValidEntryUrl(entries, origin);
+      if (entryUrl) {
+        try {
+          const response = await fetch(entryUrl, { method: 'GET', redirect: 'manual', signal });
+          const cookie = extractMintedCookie(response.headers);
+          await response.body?.cancel();
+          if (response.status === 303 && cookie) {
+            const admission = auth.admit({
+              headers: { host: origin.host, cookie },
+              method: 'GET',
+              url: origin.href,
+              transport: 'http',
+            });
+            if (admission && admission.rejection === undefined && admission.peer && !admission.peer.signal?.aborted) {
+              return cookie;
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    return null;
+  }
+}

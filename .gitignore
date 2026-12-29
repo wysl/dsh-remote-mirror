@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+cert/
+*.log
+*.key
+*.pem
+.env
+.env.*
+auth-state.json
+.DS_Store
+ios/build/
+ios/*.xcodeproj/
+ios/DerivedData/
