@@ -126,16 +126,24 @@ declare global {
 
   function sampleThemeColor(): string {
     try {
-      const bodyBg = document.body ? getComputedStyle(document.body).backgroundColor : '';
-      const htmlBg = getComputedStyle(document.documentElement).backgroundColor;
-      const picked = bodyBg && bodyBg !== 'rgba(0, 0, 0, 0)' && bodyBg !== 'transparent' ? bodyBg : htmlBg;
-      if (picked && picked !== 'rgba(0, 0, 0, 0)' && picked !== 'transparent') {
-        return picked;
+      const candidates = [
+        document.querySelector('#root'),
+        document.querySelector('#app'),
+        document.querySelector('main'),
+        document.body,
+        document.documentElement,
+      ];
+      for (const el of candidates) {
+        if (!el) continue;
+        const bg = getComputedStyle(el).backgroundColor;
+        if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') {
+          return bg;
+        }
       }
     } catch {
       // ignore
     }
-    return '#0b1220';
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? '#0b1220' : '#ffffff';
   }
 
   function applyViewport(): void {
@@ -181,6 +189,10 @@ declare global {
   styleEl.textContent = `
     html {
       -webkit-text-size-adjust: 100%;
+      min-height: 100%;
+    }
+    body {
+      min-height: 100%;
     }
     html.dsh-rm-safe-top body {
       padding-top: env(safe-area-inset-top, 0px);
@@ -502,6 +514,14 @@ declare global {
       viewportWidth: prefs.viewportWidth,
       viewMode: prefs.viewMode,
     });
+    // Re-sample theme color after SPA finishes hydrating light/dark styles
+    setTimeout(() => {
+      postToNative('state', {
+        viewportWidth: prefs.viewportWidth,
+        viewMode: prefs.viewMode,
+        themeColor: sampleThemeColor(),
+      });
+    }, 800);
   }
 
   if (dock && window.visualViewport) {

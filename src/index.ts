@@ -262,6 +262,7 @@ export function apply(ctx: CordisContextLike, rawConfig: Record<string, unknown>
 
   if (typeof ctx.inject === 'function') {
     ctx.inject(['webServer'], registerControlApi);
+    ctx.inject(['connection'], () => upstream.invalidate());
   } else if (ctx.webServer) {
     registerControlApi(ctx);
   }

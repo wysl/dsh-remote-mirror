@@ -697,7 +697,17 @@ self.addEventListener('fetch', () => {});
       if (!val) continue;
       const lower = key.toLowerCase();
       if (HOP_BY_HOP_HEADERS.has(lower)) continue;
-      if (lower === 'host' || lower === 'origin' || lower === 'referer' || lower === 'cookie') continue;
+      if (
+        lower === 'host' ||
+        lower === 'origin' ||
+        lower === 'referer' ||
+        lower === 'cookie' ||
+        lower === 'authorization' ||
+        lower === 'forwarded' ||
+        lower.startsWith('x-forwarded-')
+      ) {
+        continue;
+      }
       headers[lower] = val;
     }
 
@@ -714,11 +724,12 @@ self.addEventListener('fetch', () => {});
       }
     }
 
-    // Merge DSH loopback cookie with any non-gateway cookies
-    const passthroughCookies = stripSessionCookie(req.headers.cookie);
-    const cookieParts = [target.cookie, passthroughCookies].filter(Boolean);
-    if (cookieParts.length > 0) {
-      headers.cookie = cookieParts.join('; ');
+    // Attach DSH's minted loopback cookie (never leak remote gateway cookie to DSH)
+    if (target.cookie) {
+      headers.cookie = target.cookie;
+    } else {
+      const passthroughCookies = stripSessionCookie(req.headers.cookie);
+      if (passthroughCookies) headers.cookie = passthroughCookies;
     }
 
     // Request uncompressed HTML on document navigation so we can cleanly inject the iOS/PC mirror script
@@ -754,6 +765,10 @@ self.addEventListener('fetch', () => {});
             if (v === undefined) continue;
             const lower = k.toLowerCase();
             if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+            if (lower === 'set-cookie') {
+              // Never let upstream loopback Set-Cookie interfere with our single-port gateway session
+              continue;
+            }
             if (lower === 'location' && typeof v === 'string') {
               // Rewrite absolute loopback redirect back to relative path
               if (v.startsWith(target.origin.origin)) {
@@ -847,10 +862,11 @@ self.addEventListener('fetch', () => {});
       origin: target.origin.origin,
       host: target.origin.host,
     };
-    const passthroughCookies = stripSessionCookie(req.headers.cookie);
-    const cookieParts = [target.cookie, passthroughCookies].filter(Boolean);
-    if (cookieParts.length > 0) {
-      upstreamHeaders.cookie = cookieParts.join('; ');
+    if (target.cookie) {
+      upstreamHeaders.cookie = target.cookie;
+    } else {
+      const passthroughCookies = stripSessionCookie(req.headers.cookie);
+      if (passthroughCookies) upstreamHeaders.cookie = passthroughCookies;
     }
 
     const rawProtocols = req.headers['sec-websocket-protocol'];

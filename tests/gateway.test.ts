@@ -239,4 +239,50 @@ describe('DSH Remote Mirror single-port HTTPS + WS gateway', () => {
     });
     expect(afterRevoke.status).toBe(401);
   });
+
+  it('mints DSH loopback session cookie from Cordis entry-url object format', async () => {
+    const authServer = http.createServer((req, res) => {
+      if (req.url === '/?token=test-bootstrap-token') {
+        res.writeHead(303, {
+          location: '/',
+          'set-cookie': 'dsh_sid=minted-ok-123; Path=/; HttpOnly',
+        });
+        res.end();
+        return;
+      }
+      res.writeHead(200);
+      res.end('ok');
+    });
+    await new Promise<void>((r) => authServer.listen(0, '127.0.0.1', () => r()));
+    const addr = authServer.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const originHref = `http://127.0.0.1:${port}/`;
+
+    try {
+      const listener = { getOrigin: () => originHref };
+      const rawAuth = {
+        admit: (req: { headers: Record<string, string> }) =>
+          req.headers.cookie === 'dsh_sid=minted-ok-123'
+            ? { peer: { signal: { aborted: false } } }
+            : { rejection: 'unauthorized' },
+      };
+      const proxiedAuth = { [Symbol.for('cordis.original')]: rawAuth };
+      const mockCtx = {
+        get: (name: string) => (name === 'webServer' ? listener : name === 'connection' ? proxiedAuth : undefined),
+        emit: (...args: unknown[]) => {
+          const [, event, origin, entries] = args;
+          if (event === 'webserver/entry-url' && typeof origin === 'string' && Array.isArray(entries)) {
+            entries.push({ url: `${origin}?token=test-bootstrap-token` });
+          }
+        },
+      };
+
+      const resolver = new DshUpstreamResolver(mockCtx);
+      const target = await resolver.resolve();
+      expect(target).not.toBeNull();
+      expect(target!.cookie).toBe('dsh_sid=minted-ok-123');
+    } finally {
+      await new Promise<void>((r) => authServer.close(() => r()));
+    }
+  });
 });

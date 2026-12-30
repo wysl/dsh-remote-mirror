@@ -1,7 +1,7 @@
 {
   "id": "com.wysl.dsh-remote-mirror",
   "name": "@wysl/dsh-remote-mirror",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "manifestVersion": "0.15",
   "facets": {
     "host": {

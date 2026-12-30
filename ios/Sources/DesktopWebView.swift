@@ -87,8 +87,10 @@ final class WebController: ObservableObject {
     }
 
     func applyThemeColorString(_ css: String) {
-        if let color = Self.parseCssColor(css) {
-            statusBarColor = color
+        if let uiColor = Self.parseCssUIColor(css) {
+            statusBarColor = Color(uiColor: uiColor)
+            webView?.backgroundColor = uiColor
+            webView?.scrollView.backgroundColor = uiColor
         }
     }
 
@@ -96,17 +98,17 @@ final class WebController: ObservableObject {
         webView?.evaluateJavaScript(js, completionHandler: nil)
     }
 
-    private static func parseCssColor(_ raw: String) -> Color? {
+    private static func parseCssUIColor(_ raw: String) -> UIColor? {
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if s.hasPrefix("#") {
             let hex = String(s.dropFirst())
             var val: UInt64 = 0
             guard Scanner(string: hex).scanHexInt64(&val) else { return nil }
             if hex.count == 6 {
-                let r = Double((val >> 16) & 0xFF) / 255.0
-                let g = Double((val >> 8) & 0xFF) / 255.0
-                let b = Double(val & 0xFF) / 255.0
-                return Color(red: r, green: g, blue: b)
+                let r = CGFloat((val >> 16) & 0xFF) / 255.0
+                let g = CGFloat((val >> 8) & 0xFF) / 255.0
+                let b = CGFloat(val & 0xFF) / 255.0
+                return UIColor(red: r, green: g, blue: b, alpha: 1.0)
             }
         } else if s.hasPrefix("rgb") {
             let digits = s
@@ -116,7 +118,7 @@ final class WebController: ObservableObject {
                 .split(separator: ",")
                 .compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
             if digits.count >= 3 {
-                return Color(red: digits[0] / 255.0, green: digits[1] / 255.0, blue: digits[2] / 255.0)
+                return UIColor(red: CGFloat(digits[0] / 255.0), green: CGFloat(digits[1] / 255.0), blue: CGFloat(digits[2] / 255.0), alpha: 1.0)
             }
         }
         return nil
