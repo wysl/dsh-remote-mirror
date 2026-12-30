@@ -11,6 +11,7 @@ struct HomeView: View {
 
     @State private var showScanner = false
     @State private var editingProfile: ServerProfile?
+    @State private var pickingProfile: ServerProfile?
     @State private var showAddSheet = false
 
     var body: some View {
@@ -77,6 +78,14 @@ struct HomeView: View {
                 Task { await store.ping(updated) }
             }
         }
+        .sheet(item: $pickingProfile) { profile in
+            EndpointPickerSheet(profile: profile, store: store) { selectedUrl in
+                store.markConnected(profile)
+                onConnect(profile, selectedUrl)
+            }
+            .presentationDetents([.fraction(0.45), .medium])
+            .presentationDragIndicator(.visible)
+        }
     }
 
     private var emptyStateView: some View {
@@ -136,7 +145,7 @@ struct HomeView: View {
                         }
                         .contextMenu {
                             Button {
-                                guard let url = profile.baseURL else { return }
+                                guard let url = store.bestOnlineURL(for: profile) else { return }
                                 store.markConnected(profile)
                                 onConnect(profile, url)
                             } label: {
@@ -197,11 +206,10 @@ struct HomeView: View {
         let status = store.reachability[profile.id] ?? .unknown
         let rawHost = profile.baseURL?.host ?? ""
         let nameMatchesHost = !rawHost.isEmpty && profile.name.caseInsensitiveCompare(rawHost) == .orderedSame
+        let endpointCount = profile.endpoints.count
 
         return Button {
-            guard let url = profile.baseURL else { return }
-            store.markConnected(profile)
-            onConnect(profile, url)
+            pickingProfile = profile
         } label: {
             HStack(spacing: 12) {
                 deviceBadge(status)
@@ -212,8 +220,8 @@ struct HomeView: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
 
-                    if !nameMatchesHost {
-                        Text(profile.displayHost)
+                    if !nameMatchesHost || endpointCount > 1 {
+                        Text(endpointCount > 1 ? "\(profile.displayHost) 等 \(endpointCount) 个地址" : profile.displayHost)
                             .font(.footnote.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -294,13 +302,13 @@ struct HomeView: View {
     @ViewBuilder
     private func statusPill(_ status: HostReachability) -> some View {
         switch status {
-        case .online(let ms):
-            Text("\(ms) ms")
-                .font(.caption2.monospacedDigit().weight(.semibold))
+        case .online:
+            Text("PASS")
+                .font(.caption2.weight(.bold))
                 .foregroundStyle(.green)
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 3)
-                .background(Color.green.opacity(0.14), in: Capsule())
+                .background(Color.green.opacity(0.16), in: Capsule())
         case .checking:
             ProgressView()
                 .controlSize(.small)
@@ -326,6 +334,126 @@ struct HomeView: View {
     }
 }
 
+struct EndpointPickerSheet: View {
+    let profile: ServerProfile
+    @ObservedObject var store: ServerStore
+    let onSelect: (URL) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(Array(profile.endpoints.enumerated()), id: \.offset) { idx, ep in
+                        let status = store.status(for: profile, endpoint: ep)
+                        Button {
+                            guard let url = URL(string: ep) else { return }
+                            dismiss()
+                            onSelect(url)
+                        } label: {
+                            HStack(spacing: 10) {
+                                Circle()
+                                    .fill(dotColor(for: status))
+                                    .frame(width: 9, height: 9)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(ServerProfile.displayHost(for: ep))
+                                        .font(.subheadline.monospaced().weight(.medium))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+
+                                    Text(idx == 0 ? "主地址 · \(schemeLabel(ep))" : "备用地址 \(idx) · \(schemeLabel(ep))")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+
+                                Spacer(minLength: 8)
+
+                                endpointStatusBadge(status)
+
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } header: {
+                    Text("选择连接地址（共 \(profile.endpoints.count) 个）")
+                } footer: {
+                    Text("点击任意一行立即连接该地址，右上角可重新测速。")
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle(profile.name)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task { await store.ping(profile) }
+                    } label: {
+                        Label("重新测速", systemImage: "arrow.clockwise")
+                    }
+                }
+            }
+        }
+        .onAppear {
+            let needsPing = profile.endpoints.contains { store.status(for: profile, endpoint: $0) == .unknown }
+            if needsPing {
+                Task { await store.ping(profile) }
+            }
+        }
+    }
+
+    private func schemeLabel(_ urlStr: String) -> String {
+        URL(string: urlStr)?.scheme?.uppercased() ?? "HTTPS"
+    }
+
+    private func dotColor(for status: HostReachability) -> Color {
+        switch status {
+        case .online: return .green
+        case .checking: return .orange
+        case .offline: return .red
+        case .unknown: return .secondary.opacity(0.45)
+        }
+    }
+
+    @ViewBuilder
+    private func endpointStatusBadge(_ status: HostReachability) -> some View {
+        switch status {
+        case .online(let ms):
+            Text("\(ms) ms")
+                .font(.caption2.monospacedDigit().weight(.semibold))
+                .foregroundStyle(.green)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.green.opacity(0.14), in: Capsule())
+        case .checking:
+            ProgressView()
+                .controlSize(.small)
+        case .offline(let reason):
+            Text(reason)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.red)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.red.opacity(0.12), in: Capsule())
+                .lineLimit(1)
+        case .unknown:
+            Text("待检测")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
 struct ServerEditorSheet: View {
     let existing: ServerProfile?
     let onSave: (ServerProfile) -> Void
@@ -333,42 +461,119 @@ struct ServerEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var name: String
-    @State private var urlString: String
+    @State private var urls: [String]
     @State private var allowSelfSigned: Bool
     @State private var layoutMode: String
     @State private var desktopWidth: Int
     @State private var keepScreenAwake: Bool
-    @State private var probeResult: HostReachability?
+    @State private var probeResults: [Int: HostReachability] = [:]
+    @State private var isProbing = false
 
     private let widthChoices = [1180, 1280, 1366, 1440, 1680]
+    private let maxEndpoints = 3
 
     init(existing: ServerProfile?, onSave: @escaping (ServerProfile) -> Void) {
         self.existing = existing
         self.onSave = onSave
         _name = State(initialValue: existing?.name ?? "")
-        _urlString = State(initialValue: existing?.urlString ?? "")
+        let initialUrls = existing?.endpoints ?? []
+        _urls = State(initialValue: initialUrls.isEmpty ? [""] : Array(initialUrls.prefix(3)))
         _allowSelfSigned = State(initialValue: existing?.allowSelfSigned ?? false)
         _layoutMode = State(initialValue: existing?.layoutMode ?? "smart")
         _desktopWidth = State(initialValue: existing?.desktopWidth ?? 1366)
         _keepScreenAwake = State(initialValue: existing?.keepScreenAwake ?? true)
     }
 
+    private var normalizedValidUrls: [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in urls {
+            let norm = ServerURLHelper.normalize(raw)
+            guard !norm.isEmpty, URL(string: norm)?.host != nil else { continue }
+            let key = norm.lowercased()
+            if !seen.contains(key) {
+                seen.insert(key)
+                out.append(norm)
+            }
+            if out.count >= maxEndpoints { break }
+        }
+        return out
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Section("主机信息") {
+                Section("主机名称") {
                     TextField("备注名称（如：书房主力机）", text: $name)
-                    TextField("https://域名:8787 或 https://192.168.x.x:8787", text: $urlString)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
+                }
+
+                Section {
+                    ForEach(urls.indices, id: \.self) { idx in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                TextField(
+                                    idx == 0 ? "主地址（如 https://192.168.x.x:8787）" : "备用地址 \(idx)（如 VPN IP 或域名）",
+                                    text: Binding(
+                                        get: { idx < urls.count ? urls[idx] : "" },
+                                        set: { newVal in
+                                            if idx < urls.count {
+                                                urls[idx] = newVal
+                                            }
+                                        }
+                                    )
+                                )
+                                .keyboardType(.URL)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+
+                                if urls.count > 1 {
+                                    Button(role: .destructive) {
+                                        urls.remove(at: idx)
+                                        probeResults.removeAll()
+                                    } label: {
+                                        Image(systemName: "minus.circle.fill")
+                                            .foregroundStyle(.red)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+
+                            if let res = probeResults[idx] {
+                                HStack(spacing: 6) {
+                                    switch res {
+                                    case .checking:
+                                        ProgressView().controlSize(.mini)
+                                        Text("检测中…").font(.caption2).foregroundStyle(.secondary)
+                                    case .online(let ms):
+                                        Text("PASS · \(ms) ms").font(.caption2.bold()).foregroundStyle(.green)
+                                    case .offline(let reason):
+                                        Text(reason).font(.caption2.bold()).foregroundStyle(.red)
+                                    case .unknown:
+                                        EmptyView()
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if urls.count < maxEndpoints {
+                        Button {
+                            urls.append("")
+                        } label: {
+                            Label("添加备用地址（最多 \(maxEndpoints) 个）", systemImage: "plus.circle")
+                        }
+                    }
+                } header: {
+                    Text("连接地址（\(urls.count)/\(maxEndpoints)）")
+                } footer: {
+                    Text("可同时填写局域网 IP、VPN IP 与公网域名；主页只要有任一地址连通即显示 PASS。")
                 }
 
                 Section {
                     Toggle("信任该主机的自签名本地证书", isOn: $allowSelfSigned)
                     Toggle("连接时保持屏幕常亮", isOn: $keepScreenAwake)
                 } footer: {
-                    Text("自有域名正式 HTTPS 证书请保持关闭；仅在通过局域网 IP + 插件内置自签证书直连时开启。")
+                    Text("自有域名正式 HTTPS 证书请保持关闭；仅在通过局域网/VPN IP + 插件内置自签证书直连时开启。")
                 }
 
                 Section("iPhone 布局模式") {
@@ -392,28 +597,40 @@ struct ServerEditorSheet: View {
                 Section {
                     Button {
                         Task {
-                            probeResult = .checking
-                            probeResult = await ServerStore.probe(urlString: urlString, allowSelfSigned: allowSelfSigned)
+                            isProbing = true
+                            probeResults.removeAll()
+                            let snapshot = urls
+                            let selfSigned = allowSelfSigned
+                            for i in snapshot.indices {
+                                if !snapshot[i].trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    probeResults[i] = .checking
+                                }
+                            }
+                            await withTaskGroup(of: (Int, HostReachability).self) { group in
+                                for i in snapshot.indices {
+                                    let raw = snapshot[i]
+                                    guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                                    group.addTask {
+                                        let r = await ServerStore.probe(urlString: raw, allowSelfSigned: selfSigned)
+                                        return (i, r)
+                                    }
+                                }
+                                for await (i, r) in group {
+                                    probeResults[i] = r
+                                }
+                            }
+                            isProbing = false
                         }
                     } label: {
                         HStack {
-                            Label("测试端口连通性", systemImage: "antenna.radiowaves.left.and.right")
+                            Label("测试全部地址连通性", systemImage: "antenna.radiowaves.left.and.right")
                             Spacer()
-                            if let probeResult {
-                                switch probeResult {
-                                case .checking:
-                                    ProgressView()
-                                case .online(let ms):
-                                    Text("连通 · \(ms) ms").foregroundStyle(.green).font(.caption.bold())
-                                case .offline(let reason):
-                                    Text(reason).foregroundStyle(.red).font(.caption.bold())
-                                case .unknown:
-                                    EmptyView()
-                                }
+                            if isProbing {
+                                ProgressView()
                             }
                         }
                     }
-                    .disabled(urlString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(normalizedValidUrls.isEmpty || isProbing)
                 }
             }
             .navigationTitle(existing == nil ? "添加 PC 主机" : "编辑主机")
@@ -424,15 +641,16 @@ struct ServerEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        let normalized = ServerURLHelper.normalize(urlString)
-                        guard let parsed = URL(string: normalized), parsed.host != nil else { return }
+                        let valid = normalizedValidUrls
+                        guard let first = valid.first, let parsed = URL(string: first) else { return }
                         let finalName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                             ? (ServerURLHelper.isLikelyLocalHost(parsed.host) ? "我的 PC（局域网）" : (parsed.host ?? "我的 PC"))
                             : name.trimmingCharacters(in: .whitespacesAndNewlines)
                         let profile = ServerProfile(
                             id: existing?.id ?? UUID(),
                             name: finalName,
-                            urlString: normalized,
+                            urlString: first,
+                            extraUrls: Array(valid.dropFirst()),
                             allowSelfSigned: allowSelfSigned,
                             desktopWidth: desktopWidth,
                             layoutMode: layoutMode,
@@ -442,7 +660,7 @@ struct ServerEditorSheet: View {
                         onSave(profile)
                         dismiss()
                     }
-                    .disabled(URL(string: ServerURLHelper.normalize(urlString))?.host == nil)
+                    .disabled(normalizedValidUrls.isEmpty)
                 }
             }
         }

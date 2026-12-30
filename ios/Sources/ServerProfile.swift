@@ -5,6 +5,7 @@ struct ServerProfile: Identifiable, Codable, Hashable {
     var id: UUID = UUID()
     var name: String
     var urlString: String
+    var extraUrls: [String] = []
     var allowSelfSigned: Bool
     var desktopWidth: Int = 1366
     var layoutMode: String = "smart" // "smart" | "wide" | "desktop" | "native"
@@ -12,13 +13,14 @@ struct ServerProfile: Identifiable, Codable, Hashable {
     var lastConnectedAt: Date?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, urlString, allowSelfSigned, desktopWidth, layoutMode, keepScreenAwake, lastConnectedAt
+        case id, name, urlString, extraUrls, allowSelfSigned, desktopWidth, layoutMode, keepScreenAwake, lastConnectedAt
     }
 
     init(
         id: UUID = UUID(),
         name: String,
         urlString: String,
+        extraUrls: [String] = [],
         allowSelfSigned: Bool,
         desktopWidth: Int = 1366,
         layoutMode: String = "smart",
@@ -28,6 +30,7 @@ struct ServerProfile: Identifiable, Codable, Hashable {
         self.id = id
         self.name = name
         self.urlString = urlString
+        self.extraUrls = Array(extraUrls.prefix(2))
         self.allowSelfSigned = allowSelfSigned
         self.desktopWidth = desktopWidth
         self.layoutMode = layoutMode
@@ -40,6 +43,7 @@ struct ServerProfile: Identifiable, Codable, Hashable {
         id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         name = try c.decode(String.self, forKey: .name)
         urlString = try c.decode(String.self, forKey: .urlString)
+        extraUrls = Array((try c.decodeIfPresent([String].self, forKey: .extraUrls) ?? []).prefix(2))
         allowSelfSigned = try c.decodeIfPresent(Bool.self, forKey: .allowSelfSigned) ?? false
         desktopWidth = try c.decodeIfPresent(Int.self, forKey: .desktopWidth) ?? 1366
         layoutMode = try c.decodeIfPresent(String.self, forKey: .layoutMode) ?? "smart"
@@ -47,12 +51,33 @@ struct ServerProfile: Identifiable, Codable, Hashable {
         lastConnectedAt = try c.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
     }
 
+    /// Up to 3 deduplicated normalized endpoint URLs (primary first, then backup endpoints).
+    var endpoints: [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in ([urlString] + extraUrls) {
+            let norm = ServerURLHelper.normalize(raw)
+            guard !norm.isEmpty else { continue }
+            let key = norm.lowercased()
+            if !seen.contains(key) {
+                seen.insert(key)
+                out.append(norm)
+            }
+            if out.count >= 3 { break }
+        }
+        return out
+    }
+
     var baseURL: URL? {
         URL(string: urlString)
     }
 
     var displayHost: String {
-        guard let u = baseURL, let host = u.host else { return urlString }
+        Self.displayHost(for: urlString)
+    }
+
+    static func displayHost(for urlStr: String) -> String {
+        guard let u = URL(string: urlStr), let host = u.host else { return urlStr }
         if let port = u.port {
             return "\(host):\(port)"
         }
@@ -64,7 +89,7 @@ struct ServerProfile: Identifiable, Codable, Hashable {
     }
 }
 
-enum HostReachability: Equatable {
+enum HostReachability: Equatable, Sendable {
     case unknown
     case checking
     case online(latencyMs: Int)
@@ -141,6 +166,7 @@ private final class PingSessionDelegate: NSObject, URLSessionDelegate {
 final class ServerStore: ObservableObject {
     @Published var profiles: [ServerProfile] = []
     @Published var reachability: [UUID: HostReachability] = [:]
+    @Published var endpointReachability: [UUID: [String: HostReachability]] = [:]
 
     private let storageKey = "dsh_rm_profiles_v2"
     private let legacyUrlKey = "dsh_server_url"
@@ -191,7 +217,9 @@ final class ServerStore: ObservableObject {
 
     func upsertFromQR(baseUrl: String, suggestedName: String, isLocal: Bool) -> ServerProfile {
         let normalized = ServerURLHelper.normalize(baseUrl)
-        if var existing = profiles.first(where: { $0.urlString.caseInsensitiveCompare(normalized) == .orderedSame }) {
+        if var existing = profiles.first(where: { profile in
+            profile.endpoints.contains { $0.caseInsensitiveCompare(normalized) == .orderedSame }
+        }) {
             existing.lastConnectedAt = Date()
             upsert(existing)
             return existing
@@ -211,6 +239,7 @@ final class ServerStore: ObservableObject {
     func delete(_ profile: ServerProfile) {
         profiles.removeAll { $0.id == profile.id }
         reachability.removeValue(forKey: profile.id)
+        endpointReachability.removeValue(forKey: profile.id)
         save()
     }
 
@@ -220,6 +249,23 @@ final class ServerStore: ObservableObject {
         save()
     }
 
+    func status(for profile: ServerProfile, endpoint: String) -> HostReachability {
+        endpointReachability[profile.id]?[endpoint] ?? .unknown
+    }
+
+    func bestOnlineURL(for profile: ServerProfile) -> URL? {
+        let map = endpointReachability[profile.id] ?? [:]
+        var best: (url: URL, ms: Int)?
+        for ep in profile.endpoints {
+            if case .online(let ms) = map[ep], let url = URL(string: ep) {
+                if best == nil || ms < best!.ms {
+                    best = (url, ms)
+                }
+            }
+        }
+        return best?.url ?? profile.baseURL
+    }
+
     func pingAll() {
         for profile in profiles {
             Task { await ping(profile) }
@@ -227,9 +273,56 @@ final class ServerStore: ObservableObject {
     }
 
     func ping(_ profile: ServerProfile) async {
+        let eps = profile.endpoints
+        guard !eps.isEmpty else {
+            reachability[profile.id] = .offline(reason: "无有效地址")
+            return
+        }
         reachability[profile.id] = .checking
-        let result = await Self.probe(urlString: profile.urlString, allowSelfSigned: profile.allowSelfSigned)
-        reachability[profile.id] = result
+        var initialMap: [String: HostReachability] = [:]
+        for ep in eps {
+            initialMap[ep] = .checking
+        }
+        endpointReachability[profile.id] = initialMap
+
+        let allowSelfSigned = profile.allowSelfSigned
+        var bestLatency: Int?
+        var firstOfflineReason: String?
+
+        await withTaskGroup(of: (String, HostReachability).self) { group in
+            for ep in eps {
+                group.addTask {
+                    let res = await Self.probe(urlString: ep, allowSelfSigned: allowSelfSigned)
+                    return (ep, res)
+                }
+            }
+            for await (ep, res) in group {
+                var current = endpointReachability[profile.id] ?? [:]
+                current[ep] = res
+                endpointReachability[profile.id] = current
+
+                switch res {
+                case .online(let ms):
+                    if bestLatency == nil || ms < bestLatency! {
+                        bestLatency = ms
+                    }
+                    // Immediately surface PASS as soon as any endpoint succeeds
+                    reachability[profile.id] = .online(latencyMs: bestLatency!)
+                case .offline(let reason):
+                    if firstOfflineReason == nil {
+                        firstOfflineReason = reason
+                    }
+                default:
+                    break
+                }
+            }
+        }
+
+        if let ms = bestLatency {
+            reachability[profile.id] = .online(latencyMs: ms)
+        } else {
+            reachability[profile.id] = .offline(reason: firstOfflineReason ?? "超时")
+        }
     }
 
     nonisolated static func probe(urlString: String, allowSelfSigned: Bool) async -> HostReachability {
@@ -262,9 +355,9 @@ final class ServerStore: ObservableObject {
             case .serverCertificateUntrusted, .secureConnectionFailed, .serverCertificateHasUnknownRoot:
                 return .offline(reason: "证书未信任")
             case .timedOut:
-                return .offline(reason: "连接超时")
+                return .offline(reason: "超时")
             case .cannotConnectToHost, .cannotFindHost:
-                return .offline(reason: "无法连通端口")
+                return .offline(reason: "超时")
             default:
                 return .offline(reason: err.localizedDescription)
             }

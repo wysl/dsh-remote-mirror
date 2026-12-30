@@ -53,7 +53,7 @@ struct WorkspaceView: View {
                 // Main full-PC WebView filling safe area cleanly & shrinking automatically above keyboard
                 DesktopWebView(
                     entryUrl: entryUrl,
-                    targetHost: profile.baseURL?.host,
+                    targetHost: entryUrl.host ?? profile.baseURL?.host,
                     allowSelfSignedForTargetHost: profile.allowSelfSigned,
                     initialDesktopWidth: profile.desktopWidth,
                     initialLayoutMode: profile.layoutMode,

@@ -30,7 +30,7 @@ struct DshRemoteMirrorApp: App {
                             }
                         }
                     )
-                    .id(session.profile.id)
+                    .id("\(session.profile.id.uuidString)|\(session.entryUrl.absoluteString)")
                     .transition(.opacity)
                 } else {
                     HomeView(store: store) { profile, url in
