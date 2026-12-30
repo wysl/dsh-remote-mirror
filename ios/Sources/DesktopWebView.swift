@@ -120,8 +120,8 @@ final class WebController: ObservableObject {
     private func resetZoomSoon() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
             guard let sv = self?.webView?.scrollView else { return }
-            if sv.zoomScale != 1.0 && sv.minimumZoomScale > 0 {
-                sv.setZoomScale(sv.minimumZoomScale, animated: true)
+            if sv.zoomScale > 1.02 {
+                sv.setZoomScale(1.0, animated: true)
             }
         }
     }
@@ -160,6 +160,7 @@ final class WebController: ObservableObject {
             statusBarColor = Color(uiColor: uiColor)
             webView?.backgroundColor = uiColor
             webView?.scrollView.backgroundColor = uiColor
+            webView?.superview?.backgroundColor = uiColor
         }
     }
 
@@ -194,6 +195,96 @@ final class WebController: ObservableObject {
     }
 }
 
+/// Pure UIKit host container that synchronizes WKWebView's bottom edge directly to Apple's
+/// native keyboard animation curve (curve 7 spring / interactive drag), avoiding SwiftUI
+/// GeometryReader relayout storms and redundant WebKit viewport rewrites when typing.
+final class KeyboardAvoidingWebContainer: UIView {
+    let webView: WKWebView
+    private var bottomConstraint: NSLayoutConstraint!
+    private var keyboardObservers: [NSObjectProtocol] = []
+    private var currentOverlap: CGFloat = 0
+
+    init(webView: WKWebView) {
+        self.webView = webView
+        super.init(frame: .zero)
+        backgroundColor = .systemBackground
+        clipsToBounds = true
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(webView)
+        bottomConstraint = webView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: 0)
+        NSLayoutConstraint.activate([
+            webView.topAnchor.constraint(equalTo: topAnchor),
+            webView.leadingAnchor.constraint(equalTo: leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: trailingAnchor),
+            bottomConstraint,
+        ])
+        observeKeyboard()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        keyboardObservers.forEach { NotificationCenter.default.removeObserver($0) }
+    }
+
+    private func observeKeyboard() {
+        let nc = NotificationCenter.default
+        let changeObs = nc.addObserver(
+            forName: UIResponder.keyboardWillChangeFrameNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                self?.handleKeyboard(note, hiding: false)
+            }
+        }
+        let hideObs = nc.addObserver(
+            forName: UIResponder.keyboardWillHideNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                self?.handleKeyboard(note, hiding: true)
+            }
+        }
+        keyboardObservers = [changeObs, hideObs]
+    }
+
+    private func handleKeyboard(_ note: Notification, hiding: Bool) {
+        guard let win = window else { return }
+        let userInfo = note.userInfo ?? [:]
+        let duration = (userInfo[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double) ?? 0.25
+        let curveRaw = (userInfo[UIResponder.keyboardAnimationCurveUserInfoKey] as? UInt) ?? 7
+
+        let newOverlap: CGFloat
+        if hiding {
+            newOverlap = 0
+        } else if let endFrameScreen = userInfo[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
+            let endFrameInWindow = win.convert(endFrameScreen, from: nil)
+            let endFrameInSelf = convert(endFrameInWindow, from: win)
+            newOverlap = max(0, bounds.maxY - endFrameInSelf.minY)
+        } else {
+            return
+        }
+
+        guard abs(newOverlap - currentOverlap) > 0.5 else { return }
+        currentOverlap = newOverlap
+        bottomConstraint.constant = -newOverlap
+
+        if duration > 0.001 {
+            let options = UIView.AnimationOptions(rawValue: curveRaw << 16)
+                .union([.beginFromCurrentState, .allowUserInteraction])
+            UIView.animate(withDuration: duration, delay: 0, options: options) {
+                self.layoutIfNeeded()
+            }
+        } else {
+            layoutIfNeeded()
+        }
+    }
+}
+
 struct DesktopWebView: UIViewRepresentable {
     let entryUrl: URL
     let targetHost: String?
@@ -216,7 +307,7 @@ struct DesktopWebView: UIViewRepresentable {
         )
     }
 
-    func makeUIView(context: Context) -> WKWebView {
+    func makeUIView(context: Context) -> KeyboardAvoidingWebContainer {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
@@ -244,7 +335,7 @@ struct DesktopWebView: UIViewRepresentable {
           screenWidthPt: \(Int(initW)),
           screenHeightPt: \(Int(initH)),
           deviceTier: '\(escapedTier)',
-          version: '0.4.2'
+          version: '0.4.3'
         };
         (function () {
           if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && !CSS.__dshRmPatchedOverflowAnchor) {
@@ -306,17 +397,17 @@ struct DesktopWebView: UIViewRepresentable {
         controller.viewportWidth = initialDesktopWidth
         controller.viewMode = initialLayoutMode
         controller.load(url: entryUrl)
-        return webView
+        return KeyboardAvoidingWebContainer(webView: webView)
     }
 
-    func updateUIView(_ webView: WKWebView, context: Context) {
+    func updateUIView(_ container: KeyboardAvoidingWebContainer, context: Context) {
         context.coordinator.allowSelfSignedForTargetHost = allowSelfSignedForTargetHost
     }
 
-    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
-        uiView.scrollView.delegate = nil
+    static func dismantleUIView(_ container: KeyboardAvoidingWebContainer, coordinator: Coordinator) {
+        container.webView.scrollView.delegate = nil
         coordinator.detachObservers()
-        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "dshRemote")
+        container.webView.configuration.userContentController.removeScriptMessageHandler(forName: "dshRemote")
     }
 
     @MainActor
@@ -374,7 +465,7 @@ struct DesktopWebView: UIViewRepresentable {
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             guard controller.viewMode != "native" else { return }
             let atBaseZoom = scrollView.zoomScale <= max(scrollView.minimumZoomScale, 0.22) + 0.03 || scrollView.zoomScale <= 1.01
-            if atBaseZoom && (scrollView.contentOffset.x != 0 || scrollView.contentOffset.y != 0) {
+            if atBaseZoom && (abs(scrollView.contentOffset.x) > 0.5 || abs(scrollView.contentOffset.y) > 0.5) {
                 scrollView.contentOffset = .zero
             }
         }
@@ -444,11 +535,11 @@ struct DesktopWebView: UIViewRepresentable {
 
         private func settleAfterKeyboardDismiss() {
             guard let sv = trackedWebView?.scrollView else { return }
-            if sv.minimumZoomScale > 0 && abs(sv.zoomScale - sv.minimumZoomScale) < 0.08 {
-                sv.setZoomScale(sv.minimumZoomScale, animated: true)
+            if sv.zoomScale > 1.02 {
+                sv.setZoomScale(1.0, animated: true)
             }
-            if sv.contentOffset.y < 0 || sv.contentOffset.x < 0 {
-                sv.setContentOffset(CGPoint(x: max(0, sv.contentOffset.x), y: max(0, sv.contentOffset.y)), animated: true)
+            if abs(sv.contentOffset.y) > 0.5 || abs(sv.contentOffset.x) > 0.5 {
+                sv.setContentOffset(.zero, animated: false)
             }
         }
 

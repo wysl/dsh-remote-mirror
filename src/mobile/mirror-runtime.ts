@@ -71,7 +71,7 @@ declare global {
     desktopViewportWidth: window.__DSH_NATIVE_APP__?.desktopWidth || 1366,
     healthPath: '/__dsh_remote/health',
     logoutPath: '/__auth/logout',
-    version: '0.4.2',
+    version: '0.4.3',
   };
 
   const STORAGE_KEY = 'dsh_rm_prefs_v3';
@@ -87,6 +87,7 @@ declare global {
   let nativeScreenH = window.__DSH_NATIVE_APP__?.screenHeightPt || 0;
   let lastEffectiveWidth = 740;
   let lastScale = 0.58;
+  let lastViewportMetaContent = '';
   let lastSidebarOpen: boolean | null = null;
   let activeDrawerEl: HTMLElement | null = null;
   let drawerSyncRaf = 0;
@@ -149,7 +150,10 @@ declare global {
     }
     const maxScale = lockMaxScale ? scale.toFixed(4) : '3.5';
     const scalable = lockMaxScale ? 'no' : 'yes';
-    meta.content = `width=${targetWidth}, initial-scale=${scale.toFixed(4)}, minimum-scale=0.22, maximum-scale=${maxScale}, user-scalable=${scalable}, viewport-fit=cover`;
+    const nextContent = `width=${targetWidth}, initial-scale=${scale.toFixed(4)}, minimum-scale=0.22, maximum-scale=${maxScale}, user-scalable=${scalable}, viewport-fit=cover`;
+    if (meta.content === nextContent && lastViewportMetaContent === nextContent) return;
+    lastViewportMetaContent = nextContent;
+    meta.content = nextContent;
   }
 
   function lockFocusAutoZoom(): void {
@@ -359,7 +363,7 @@ declare global {
     // Exact height in CSS px corresponding to 100% of the iPhone viewport so Electron-style 100vh apps fill top-to-bottom
     const targetHeightPx = Math.round(screenPtH / scale);
 
-    writeViewportMeta(targetWidth, scale, false);
+    writeViewportMeta(targetWidth, scale, isEditableElement(document.activeElement));
 
     const root = document.documentElement;
     root.style.setProperty('--dsh-rm-pc-width', `${targetWidth}px`);
@@ -514,9 +518,6 @@ declare global {
     html.dsh-rm-ios-touch main,
     html.dsh-rm-ios-touch [class*="composer" i] {
       padding-bottom: 6px;
-    }
-    html.dsh-rm-kbd-open main {
-      padding-bottom: 10px;
     }
     /* Portrait Smart Mode: Expanded sidebar glides smoothly as a native left drawer without squishing chat or jumping zoom */
     #dsh-rm-backdrop {
@@ -1062,13 +1063,13 @@ declare global {
       'focusin',
       (e) => {
         if (isEditableElement(e.target)) {
-          document.documentElement.classList.add('dsh-rm-kbd-open');
           lockFocusAutoZoom();
           pinOuterScroll();
 
-          // On portrait iPhone in Smart mode, auto-collapse sidebar when keyboard opens so chat/composer gets full width
+          // On portrait iPhone in Smart mode, auto-collapse sidebar when keyboard opens using O(1) cached state
+          // (avoids synchronous querySelectorAll/getComputedStyle layout thrash during keyboard animation)
           const { isLandscape } = computeViewportMetrics();
-          if (!isLandscape && prefs.viewMode === 'smart' && prefs.autoCollapseOnInput && detectSidebarOpen()) {
+          if (!isLandscape && prefs.viewMode === 'smart' && prefs.autoCollapseOnInput && lastSidebarOpen) {
             toggleDshSidebar();
           }
         }
@@ -1082,7 +1083,6 @@ declare global {
         if (isEditableElement(e.target)) {
           setTimeout(() => {
             if (!isEditableElement(document.activeElement)) {
-              document.documentElement.classList.remove('dsh-rm-kbd-open');
               pinOuterScroll();
               unlockFocusAutoZoomSoon();
               postToNative('keyboardDismissed');
@@ -1262,9 +1262,13 @@ declare global {
     },
     syncMetrics(screenW: number, screenH: number) {
       if (screenW > 0 && screenH > 0) {
+        const widthChanged = Math.abs(screenW - nativeScreenW) > 1;
+        const orientChanged = (screenW > screenH) !== (nativeScreenW > nativeScreenH);
         nativeScreenW = screenW;
         nativeScreenH = screenH;
-        applyViewport();
+        if (widthChanged || orientChanged) {
+          applyViewport();
+        }
       }
     },
     checkHealth: probeHealth,

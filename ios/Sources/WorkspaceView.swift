@@ -100,8 +100,9 @@ struct WorkspaceView: View {
                         .zIndex(15)
                 }
             }
-            .onChange(of: geo.size) { _, newSize in
-                webController.syncMetrics(width: newSize.width, height: newSize.height)
+            // Only re-sync viewport metrics on true orientation / width changes, NEVER on keyboard show/hide
+            .onChange(of: geo.size.width) { _, _ in
+                webController.syncMetrics(width: geo.size.width, height: geo.size.height)
             }
             .sheet(isPresented: $showControlsSheet) {
                 controlsSheet(deviceLabel: deviceLabel, isLandscape: isLandscape)
@@ -109,6 +110,9 @@ struct WorkspaceView: View {
                     .presentationDragIndicator(.visible)
             }
         }
+        // Keyboard avoidance is handled smoothly inside UIKit's KeyboardAvoidingWebContainer
+        // using Apple's exact keyboard animation curve so SwiftUI never thrashes WKWebView layout.
+        .ignoresSafeArea(.keyboard)
         .preferredColorScheme(webController.isDarkPage ? .dark : .light)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
