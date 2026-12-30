@@ -5,7 +5,26 @@
 - **强制配置认证**：未在 PC 端完成管理员密码初始化前，自动拒绝所有外部连接；支持 **密码 (scrypt) + TOTP 二次验证 + 一次性扫码/6 位 PIN 配对 + 设备会话吊销 + 防爆破限流 + CSWSH 校验**。
 - **完整 PC 端布局与全部功能**：透明反代 DSH 本机 loopback Web GUI（含全部已装插件 UI 与 RPC），在手机端保持桌面逻辑宽度（默认 `1366px`，可切换 `1280/1366/1440/1680`、适应屏宽 / 1:1 像素、长按右键与快捷键条）。
 - **支持 域名 + HTTPS + IP**：支持自有域名证书（`custom`）、内置支持域名+IP SAN 的本地 HTTPS 证书（`self-signed`，含 iOS `.mobileconfig` 信任描述文件），以及前置反代模式（`http`）。
-- **兼容 iOS 26 / iOS 27**：提供 **PWA 桌面 Web App** 与 **原生 SwiftUI `WKWebView` 壳工程 (`ios/`)**（配 GitHub Actions `macos-latest` 自动构建未签名 `.ipa`）。
+- **兼容 iOS 26 / iOS 27**：提供 **PWA 桌面 Web App** 与 **原生 SwiftUI `WKWebView` 壳工程 (`ios/`)**（配 GitHub Actions `macos-15-intel` 自动构建未签名 `.ipa`）。
+
+## 界面预览
+
+### PC 端插件设置面板（DeepSeek Harness）
+![PC 端插件设置面板](docs/screenshots/dsh-plugin-settings.png)
+
+### iOS 端原生 App（主机列表 & 完整 PC 桌面映射）
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/ios-host-list.jpg" alt="iOS 主机列表与默认体验设置" width="320" />
+      <br /><sub>主机列表 · 延迟测速 · 默认体验设置</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/ios-workspace-sidebar.jpg" alt="iOS 完整 PC 桌面与智能抽屉侧栏" width="320" />
+      <br /><sub>完整 PC 桌面 · 左边缘呼出侧栏</sub>
+    </td>
+  </tr>
+</table>
 
 ## 1. 本地编译与测试（Windows / Node 22+）
 
