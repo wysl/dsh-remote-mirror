@@ -3,6 +3,18 @@
   "version": "0.4.4",
   "private": false,
   "license": "MIT",
+  "author": "wysl",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wysl/dsh-remote-mirror.git"
+  },
+  "homepage": "https://github.com/wysl/dsh-remote-mirror#readme",
+  "bugs": {
+    "url": "https://github.com/wysl/dsh-remote-mirror/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "Single-port authenticated remote gateway for DeepSeek Harness: full PC layout & features on mobile (iOS 26/27 PWA + native iOS shell) over Domain + HTTPS + IP.",
   "keywords": [
     "dsh",
