@@ -82,6 +82,43 @@ declare global {
   let nativeScreenH = window.__DSH_NATIVE_APP__?.screenHeightPt || 0;
   let lastEffectiveWidth = 800;
   let lastScale = 0.5;
+  let zoomUnlockTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function isEditableElement(el: EventTarget | null): el is HTMLElement {
+    if (!(el instanceof HTMLElement)) return false;
+    const tag = el.tagName;
+    if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+    if (tag === 'INPUT') {
+      const type = (el.getAttribute('type') || 'text').toLowerCase();
+      return !['checkbox', 'radio', 'button', 'submit', 'reset', 'range', 'color', 'file'].includes(type);
+    }
+    return el.isContentEditable || Boolean(el.closest('[contenteditable="true"], [contenteditable=""]'));
+  }
+
+  function writeViewportMeta(targetWidth: number, scale: number, lockMaxScale: boolean): void {
+    let meta = document.getElementById('dsh-rm-viewport') as HTMLMetaElement | null;
+    if (!meta) {
+      meta = document.querySelector('meta[name="viewport"]') as HTMLMetaElement | null;
+    }
+    if (!meta) {
+      meta = document.createElement('meta');
+      meta.name = 'viewport';
+      meta.id = 'dsh-rm-viewport';
+      document.head.appendChild(meta);
+    }
+    const maxScale = lockMaxScale ? scale.toFixed(4) : '3.5';
+    const scalable = lockMaxScale ? 'no' : 'yes';
+    meta.content = `width=${targetWidth}, initial-scale=${scale.toFixed(4)}, minimum-scale=0.22, maximum-scale=${maxScale}, user-scalable=${scalable}, viewport-fit=cover`;
+  }
+
+  function lockFocusAutoZoomBriefly(): void {
+    if (zoomUnlockTimer) clearTimeout(zoomUnlockTimer);
+    writeViewportMeta(lastEffectiveWidth, lastScale, true);
+    zoomUnlockTimer = setTimeout(() => {
+      zoomUnlockTimer = null;
+      writeViewportMeta(lastEffectiveWidth, lastScale, false);
+    }, 420);
+  }
 
   function loadPrefs(): Prefs {
     try {
@@ -240,17 +277,6 @@ declare global {
   }
 
   function applyViewport(): void {
-    let meta = document.getElementById('dsh-rm-viewport') as HTMLMetaElement | null;
-    if (!meta) {
-      meta = document.querySelector('meta[name="viewport"]') as HTMLMetaElement | null;
-    }
-    if (!meta) {
-      meta = document.createElement('meta');
-      meta.name = 'viewport';
-      meta.id = 'dsh-rm-viewport';
-      document.head.appendChild(meta);
-    }
-
     const { targetWidth, scale, isLandscape, screenPtH } = computeViewportMetrics();
     lastEffectiveWidth = targetWidth;
     lastScale = scale;
@@ -258,7 +284,7 @@ declare global {
     // Exact height in CSS px corresponding to 100% of the iPhone viewport so Electron-style 100vh apps fill top-to-bottom
     const targetHeightPx = Math.round(screenPtH / scale);
 
-    meta.content = `width=${targetWidth}, initial-scale=${scale.toFixed(4)}, minimum-scale=0.22, maximum-scale=3.5, user-scalable=yes, viewport-fit=cover`;
+    writeViewportMeta(targetWidth, scale, false);
 
     const root = document.documentElement;
     root.style.setProperty('--dsh-rm-pc-width', `${targetWidth}px`);
@@ -743,6 +769,65 @@ declare global {
       postToNative('logout');
       window.location.replace('/__auth/login');
     });
+  }
+
+  // Prevent iOS WebKit auto-zoom blow-up when tapping input/textarea/contenteditable while keeping manual pinch-zoom intact
+  if (isTouchDevice) {
+    document.addEventListener(
+      'touchstart',
+      (e) => {
+        if (e.touches.length === 1 && isEditableElement(e.target)) {
+          lockFocusAutoZoomBriefly();
+        }
+      },
+      { capture: true, passive: true },
+    );
+
+    document.addEventListener(
+      'focusin',
+      (e) => {
+        if (isEditableElement(e.target)) {
+          lockFocusAutoZoomBriefly();
+          const targetEl = e.target;
+          setTimeout(() => {
+            try {
+              targetEl.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+            } catch {
+              // ignore
+            }
+          }, 260);
+        }
+      },
+      true,
+    );
+
+    document.addEventListener(
+      'focusout',
+      (e) => {
+        if (isEditableElement(e.target)) {
+          setTimeout(() => {
+            if (!isEditableElement(document.activeElement)) {
+              window.scrollTo(0, 0);
+              postToNative('keyboardDismissed');
+            }
+          }, 120);
+        }
+      },
+      true,
+    );
+
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('resize', () => {
+        const active = document.activeElement;
+        if (isEditableElement(active)) {
+          try {
+            active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          } catch {
+            // ignore
+          }
+        }
+      });
+    }
   }
 
   // Long press -> PC Right-Click emulation

@@ -252,6 +252,8 @@ struct DesktopWebView: UIViewRepresentable {
 
         private var observations: [NSKeyValueObservation] = []
         private var downloadDestinations: [ObjectIdentifier: URL] = [:]
+        private var keyboardHideObserver: NSObjectProtocol?
+        private weak var trackedWebView: WKWebView?
 
         init(
             targetHost: String?,
@@ -266,6 +268,16 @@ struct DesktopWebView: UIViewRepresentable {
         }
 
         func attachObservers(to webView: WKWebView) {
+            trackedWebView = webView
+            keyboardHideObserver = NotificationCenter.default.addObserver(
+                forName: UIResponder.keyboardWillHideNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.settleAfterKeyboardDismiss()
+                }
+            }
             observations = [
                 webView.observe(\.estimatedProgress, options: [.new]) { [weak self] wv, _ in
                     Task { @MainActor in self?.controller.estimatedProgress = wv.estimatedProgress }
@@ -291,6 +303,20 @@ struct DesktopWebView: UIViewRepresentable {
         func detachObservers() {
             observations.forEach { $0.invalidate() }
             observations.removeAll()
+            if let obs = keyboardHideObserver {
+                NotificationCenter.default.removeObserver(obs)
+                keyboardHideObserver = nil
+            }
+        }
+
+        private func settleAfterKeyboardDismiss() {
+            guard let sv = trackedWebView?.scrollView else { return }
+            if sv.minimumZoomScale > 0 && abs(sv.zoomScale - sv.minimumZoomScale) < 0.08 {
+                sv.setZoomScale(sv.minimumZoomScale, animated: true)
+            }
+            if sv.contentOffset.y < 0 || sv.contentOffset.x < 0 {
+                sv.setContentOffset(CGPoint(x: max(0, sv.contentOffset.x), y: max(0, sv.contentOffset.y)), animated: true)
+            }
         }
 
         // MARK: - WKScriptMessageHandler
@@ -303,6 +329,8 @@ struct DesktopWebView: UIViewRepresentable {
             switch type {
             case "logout":
                 onLogout()
+            case "keyboardDismissed":
+                settleAfterKeyboardDismiss()
             case "ready", "state":
                 if let w = payload?["viewportWidth"] as? Int {
                     controller.viewportWidth = w
