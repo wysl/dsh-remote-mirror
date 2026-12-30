@@ -45,9 +45,10 @@ final class WebController: ObservableObject {
     @Published var currentUrlString = ""
     @Published var isOnline = true
     @Published var viewportWidth = 1366
-    @Published var effectiveWidth = 786
-    @Published var currentScale: Double = 0.5
+    @Published var effectiveWidth = 960
+    @Published var currentScale: Double = 0.44
     @Published var viewMode = "smart" // "smart" | "wide" | "desktop" | "native"
+    @Published var sidebarOpen = true
     @Published var isDarkPage = false
     @Published var statusBarColor: Color = Color.white
 
@@ -100,6 +101,10 @@ final class WebController: ObservableObject {
         viewMode = mode
         eval("window.__DSH_RM_API__?.setViewMode('\(mode)');")
         resetZoomSoon()
+    }
+
+    func setAutoCollapseOnInput(_ enabled: Bool) {
+        eval("window.__DSH_RM_API__?.setAutoCollapseOnInput(\(enabled));")
     }
 
     func toggleSidebar() {
@@ -195,8 +200,10 @@ struct DesktopWebView: UIViewRepresentable {
     let allowSelfSignedForTargetHost: Bool
     let initialDesktopWidth: Int
     let initialLayoutMode: String
+    let initialAutoCollapseOnInput: Bool
     let screenSizePt: CGSize
     @ObservedObject var controller: WebController
+    let onOpenControls: () -> Void
     let onLogout: () -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -204,6 +211,7 @@ struct DesktopWebView: UIViewRepresentable {
             targetHost: targetHost?.lowercased(),
             allowSelfSignedForTargetHost: allowSelfSignedForTargetHost,
             controller: controller,
+            onOpenControls: onOpenControls,
             onLogout: onLogout
         )
     }
@@ -232,10 +240,11 @@ struct DesktopWebView: UIViewRepresentable {
           platform: 'ios',
           desktopWidth: \(initialDesktopWidth),
           layoutMode: '\(initialLayoutMode)',
+          autoCollapseOnInput: \(initialAutoCollapseOnInput),
           screenWidthPt: \(Int(initW)),
           screenHeightPt: \(Int(initH)),
           deviceTier: '\(escapedTier)',
-          version: '0.2.2'
+          version: '0.3.1'
         };
         """
         let bootScript = WKUserScript(source: bootJs, injectionTime: .atDocumentStart, forMainFrameOnly: true)
@@ -247,11 +256,12 @@ struct DesktopWebView: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         // Disable browser back/forward edge swipe (prevents accidental exit in SPA);
-        // replace left-edge swipe with native DSH sidebar toggle!
+        // left-edge swipe toggles DSH sidebar, right-edge swipe opens native Control Sheet!
         webView.allowsBackForwardNavigationGestures = false
         webView.allowsLinkPreview = false
         webView.scrollView.bouncesZoom = true
         webView.scrollView.bounces = false
+        webView.scrollView.keyboardDismissMode = .interactive
         webView.scrollView.minimumZoomScale = 0.22
         webView.scrollView.maximumZoomScale = 3.5
         webView.scrollView.contentInsetAdjustmentBehavior = .never
@@ -260,14 +270,23 @@ struct DesktopWebView: UIViewRepresentable {
         webView.scrollView.backgroundColor = .systemBackground
         webView.stripInputAccessoryBar()
 
-        // Left-edge swipe gesture -> toggle DSH PC sidebar smoothly
-        let edgeSwipe = UIScreenEdgePanGestureRecognizer(
+        // Left-edge swipe right -> toggle DSH PC sidebar
+        let leftEdgeSwipe = UIScreenEdgePanGestureRecognizer(
             target: context.coordinator,
             action: #selector(Coordinator.handleLeftEdgeSwipe(_:))
         )
-        edgeSwipe.edges = .left
-        edgeSwipe.delegate = context.coordinator
-        webView.addGestureRecognizer(edgeSwipe)
+        leftEdgeSwipe.edges = .left
+        leftEdgeSwipe.delegate = context.coordinator
+        webView.addGestureRecognizer(leftEdgeSwipe)
+
+        // Right-edge swipe left -> open native Liquid Glass Control Sheet (allows 0 floating dots!)
+        let rightEdgeSwipe = UIScreenEdgePanGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleRightEdgeSwipe(_:))
+        )
+        rightEdgeSwipe.edges = .right
+        rightEdgeSwipe.delegate = context.coordinator
+        webView.addGestureRecognizer(rightEdgeSwipe)
 
         context.coordinator.attachObservers(to: webView)
         controller.webView = webView
@@ -291,27 +310,47 @@ struct DesktopWebView: UIViewRepresentable {
         private let targetHost: String?
         var allowSelfSignedForTargetHost: Bool
         private let controller: WebController
+        private let onOpenControls: () -> Void
         private let onLogout: () -> Void
 
         private var observations: [NSKeyValueObservation] = []
         private var downloadDestinations: [ObjectIdentifier: URL] = [:]
         private var keyboardHideObserver: NSObjectProtocol?
         private weak var trackedWebView: WKWebView?
-        private var edgeSwipeTriggered = false
+        private var leftSwipeTriggered = false
+        private var rightSwipeTriggered = false
 
         @objc func handleLeftEdgeSwipe(_ gesture: UIScreenEdgePanGestureRecognizer) {
             let tx = gesture.translation(in: gesture.view).x
             switch gesture.state {
             case .began:
-                edgeSwipeTriggered = false
+                leftSwipeTriggered = false
             case .changed:
-                if !edgeSwipeTriggered && tx > 46 {
-                    edgeSwipeTriggered = true
+                if !leftSwipeTriggered && tx > 44 {
+                    leftSwipeTriggered = true
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     controller.toggleSidebar()
                 }
             case .ended, .cancelled, .failed:
-                edgeSwipeTriggered = false
+                leftSwipeTriggered = false
+            default:
+                break
+            }
+        }
+
+        @objc func handleRightEdgeSwipe(_ gesture: UIScreenEdgePanGestureRecognizer) {
+            let tx = gesture.translation(in: gesture.view).x
+            switch gesture.state {
+            case .began:
+                rightSwipeTriggered = false
+            case .changed:
+                if !rightSwipeTriggered && tx < -44 {
+                    rightSwipeTriggered = true
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onOpenControls()
+                }
+            case .ended, .cancelled, .failed:
+                rightSwipeTriggered = false
             default:
                 break
             }
@@ -328,11 +367,13 @@ struct DesktopWebView: UIViewRepresentable {
             targetHost: String?,
             allowSelfSignedForTargetHost: Bool,
             controller: WebController,
+            onOpenControls: @escaping () -> Void,
             onLogout: @escaping () -> Void
         ) {
             self.targetHost = targetHost
             self.allowSelfSignedForTargetHost = allowSelfSignedForTargetHost
             self.controller = controller
+            self.onOpenControls = onOpenControls
             self.onLogout = onLogout
         }
 
@@ -413,11 +454,18 @@ struct DesktopWebView: UIViewRepresentable {
                 if let mode = payload?["viewMode"] as? String {
                     controller.viewMode = mode
                 }
+                if let open = payload?["sidebarOpen"] as? Bool {
+                    controller.sidebarOpen = open
+                }
                 if let dark = payload?["isDark"] as? Bool {
                     controller.isDarkPage = dark
                 }
                 if let theme = payload?["themeColor"] as? String {
                     controller.applyThemeColorString(theme)
+                }
+            case "sidebarChanged":
+                if let open = payload?["sidebarOpen"] as? Bool {
+                    controller.sidebarOpen = open
                 }
             case "health":
                 if let online = payload?["online"] as? Bool {

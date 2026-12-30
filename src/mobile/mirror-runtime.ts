@@ -12,6 +12,7 @@ interface NativeAppBoot {
   platform: 'ios';
   desktopWidth?: number;
   layoutMode?: LayoutMode;
+  autoCollapseOnInput?: boolean;
   screenWidthPt?: number;
   screenHeightPt?: number;
   deviceTier?: string;
@@ -23,6 +24,7 @@ type LayoutMode = 'smart' | 'wide' | 'desktop' | 'native';
 interface DshRemoteMirrorApi {
   setViewportWidth: (width: number) => void;
   setViewMode: (mode: LayoutMode) => void;
+  setAutoCollapseOnInput: (enabled: boolean) => void;
   setSafeAreaPadding: (enabled: boolean) => void;
   toggleSidebar: () => boolean;
   sendKey: (key: string, mods?: { ctrl?: boolean; meta?: boolean; shift?: boolean; alt?: boolean }) => void;
@@ -38,6 +40,8 @@ interface DshRemoteMirrorApi {
     viewMode: LayoutMode;
     effectiveWidth: number;
     scale: number;
+    sidebarOpen: boolean;
+    autoCollapseOnInput: boolean;
     isNativeIos: boolean;
     themeColor: string;
     isDark: boolean;
@@ -74,15 +78,35 @@ declare global {
   interface Prefs {
     desktopWidth: number;
     viewMode: LayoutMode;
+    autoCollapseOnInput: boolean;
     topSafePadding: boolean;
     rightClickMode: boolean;
   }
 
   let nativeScreenW = window.__DSH_NATIVE_APP__?.screenWidthPt || 0;
   let nativeScreenH = window.__DSH_NATIVE_APP__?.screenHeightPt || 0;
-  let lastEffectiveWidth = 800;
-  let lastScale = 0.5;
+  let lastEffectiveWidth = 960;
+  let lastScale = 0.44;
+  let lastSidebarOpen: boolean | null = null;
   let zoomUnlockTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function detectSidebarOpen(): boolean {
+    if (!document.body) return true;
+    const vw = window.innerWidth || 960;
+    const vh = window.innerHeight || 800;
+    const candidates = document.querySelectorAll('aside, [class*="sidebar" i], nav');
+    for (const el of candidates) {
+      if (!(el instanceof HTMLElement)) continue;
+      if (el.closest('#dsh-rm-dock')) continue;
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.height > vh * 0.4 && rect.left < 80 && rect.right > 130 && rect.width >= 150 && rect.width < vw * 0.55) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   function isEditableElement(el: EventTarget | null): el is HTMLElement {
     if (!(el instanceof HTMLElement)) return false;
@@ -128,9 +152,14 @@ declare global {
       const modeCandidate = window.__DSH_NATIVE_APP__?.layoutMode || parsed.viewMode || 'smart';
       const validMode: LayoutMode =
         modeCandidate === 'wide' || modeCandidate === 'desktop' || modeCandidate === 'native' ? modeCandidate : 'smart';
+      const autoCollapse =
+        window.__DSH_NATIVE_APP__?.autoCollapseOnInput !== undefined
+          ? window.__DSH_NATIVE_APP__.autoCollapseOnInput
+          : parsed.autoCollapseOnInput !== false;
       return {
         desktopWidth: Math.max(760, Math.min(2560, preferredWidth)),
         viewMode: validMode,
+        autoCollapseOnInput: autoCollapse,
         topSafePadding: isNativeIos ? false : parsed.topSafePadding !== false,
         rightClickMode: false,
       };
@@ -138,6 +167,7 @@ declare global {
       return {
         desktopWidth: window.__DSH_NATIVE_APP__?.desktopWidth || boot.desktopViewportWidth || 1366,
         viewMode: 'smart',
+        autoCollapseOnInput: window.__DSH_NATIVE_APP__?.autoCollapseOnInput !== false,
         topSafePadding: !isNativeIos,
         rightClickMode: false,
       };
@@ -151,6 +181,7 @@ declare global {
         JSON.stringify({
           desktopWidth: p.desktopWidth,
           viewMode: p.viewMode,
+          autoCollapseOnInput: p.autoCollapseOnInput,
           topSafePadding: p.topSafePadding,
         }),
       );
@@ -252,14 +283,19 @@ declare global {
     let targetWidth: number;
     let scale: number;
 
+    const sidebarOpen = detectSidebarOpen();
+    lastSidebarOpen = sidebarOpen;
+
     if (prefs.viewMode === 'smart') {
       if (isLandscape) {
         // Landscape: generous full PC layout (~1180–1340px at crisp ~0.71x)
         targetWidth = Math.max(1160, Math.min(1366, Math.round(screenPtW * 1.4)));
-      } else {
-        // Portrait: keep >= 960px (Standard/Pro) or 1024px (Plus/Pro Max) so DSH stays in true side-by-side PC mode
-        // (prevents mobile overlay drawer from covering chat content or clipping the left edge of the sidebar!)
+      } else if (sidebarOpen) {
+        // Portrait + Sidebar Open: >= 960px (Standard/Pro) or 1024px (Plus/Pro Max) for true side-by-side PC layout
         targetWidth = screenPtW >= 420 ? 1024 : 960;
+      } else {
+        // Portrait + Sidebar Collapsed: comfortable enlarged reading & typing width (+38% larger text, full PC toolbar!)
+        targetWidth = screenPtW >= 420 ? 740 : 700;
       }
       scale = Math.max(0.28, Math.min(1.0, screenPtW / targetWidth));
     } else if (prefs.viewMode === 'wide') {
@@ -303,9 +339,26 @@ declare global {
       effectiveWidth: targetWidth,
       scale: Number(scale.toFixed(3)),
       viewMode: prefs.viewMode,
+      sidebarOpen: Boolean(lastSidebarOpen),
       themeColor: theme.color,
       isDark: theme.isDark,
     });
+  }
+
+  function scheduleSidebarRecheck(): void {
+    const check = () => {
+      const nowOpen = detectSidebarOpen();
+      if (lastSidebarOpen !== null && nowOpen !== lastSidebarOpen) {
+        lastSidebarOpen = nowOpen;
+        if (prefs.viewMode === 'smart') {
+          applyViewport();
+        } else {
+          postToNative('sidebarChanged', { sidebarOpen: nowOpen });
+        }
+      }
+    };
+    setTimeout(check, 120);
+    setTimeout(check, 360);
   }
 
   // Non-destructive layout polish CSS: preserves 100% of PC layout & all plugins, eliminates black bars & improves touch comfort
@@ -352,10 +405,17 @@ declare global {
       opacity: 0.78 !important;
       visibility: visible !important;
     }
-    /* Bottom breathing room so sidebar footer & composer never collide with Home Indicator */
+    /* Bottom breathing room so sidebar footer & composer status line stay symmetric and never kiss keyboard/Home bar */
     html.dsh-rm-ios-touch aside,
     html.dsh-rm-ios-touch [class*="sidebar" i] {
-      padding-bottom: max(10px, env(safe-area-inset-bottom, 0px));
+      padding-bottom: max(12px, env(safe-area-inset-bottom, 0px));
+    }
+    html.dsh-rm-ios-touch main,
+    html.dsh-rm-ios-touch [class*="composer" i] {
+      padding-bottom: 6px;
+    }
+    html.dsh-rm-kbd-open main {
+      padding-bottom: 10px;
     }
     /* Composer bottom bar: allow clean wrapping & prevent model pill from crushing Send button */
     html.dsh-rm-ios-touch [class*="composer" i] footer,
@@ -640,6 +700,7 @@ declare global {
       if (btn && btn.offsetParent !== null) {
         btn.click();
         setTimeout(() => window.scrollTo(0, window.scrollY), 60);
+        scheduleSidebarRecheck();
         return true;
       }
     }
@@ -652,6 +713,8 @@ declare global {
         const text = (btn.textContent || '').trim();
         if (text === '') {
           btn.click();
+          setTimeout(() => window.scrollTo(0, window.scrollY), 60);
+          scheduleSidebarRecheck();
           return true;
         }
       }
@@ -731,17 +794,12 @@ declare global {
       effectiveWidth: lastEffectiveWidth,
       viewMode: prefs.viewMode,
     });
-    // Re-sample once React SPA finishes hydrating light/dark styles
+    // Re-sample once React SPA finishes hydrating light/dark styles & sidebar state
     setTimeout(() => {
-      const hydrated = sampleThemeColor();
-      postToNative('state', {
-        viewportWidth: prefs.desktopWidth,
-        effectiveWidth: lastEffectiveWidth,
-        viewMode: prefs.viewMode,
-        themeColor: hydrated.color,
-        isDark: hydrated.isDark,
-      });
+      applyViewport();
     }, 700);
+    // Watch clicks anywhere in DSH (e.g. user tapping DSH's own sidebar button or picking a chat)
+    document.addEventListener('click', () => scheduleSidebarRecheck(), true);
   }
 
   if (dock && window.visualViewport) {
@@ -833,7 +891,15 @@ declare global {
       'focusin',
       (e) => {
         if (isEditableElement(e.target)) {
+          document.documentElement.classList.add('dsh-rm-kbd-open');
           lockFocusAutoZoomBriefly();
+
+          // On portrait iPhone in Smart mode, auto-collapse sidebar when keyboard opens so chat/composer gets full width
+          const { isLandscape } = computeViewportMetrics();
+          if (!isLandscape && prefs.viewMode === 'smart' && prefs.autoCollapseOnInput && detectSidebarOpen()) {
+            toggleDshSidebar();
+          }
+
           const targetEl = e.target;
           setTimeout(() => {
             try {
@@ -853,6 +919,7 @@ declare global {
         if (isEditableElement(e.target)) {
           setTimeout(() => {
             if (!isEditableElement(document.activeElement)) {
+              document.documentElement.classList.remove('dsh-rm-kbd-open');
               window.scrollTo(0, 0);
               postToNative('keyboardDismissed');
             }
@@ -860,6 +927,35 @@ declare global {
         }
       },
       true,
+    );
+
+    // Tap (not drag) on non-interactive message area while keyboard is open -> smoothly dismiss keyboard
+    let tapStartX = 0;
+    let tapStartY = 0;
+    document.addEventListener(
+      'touchstart',
+      (e) => {
+        if (e.touches.length === 1) {
+          tapStartX = e.touches[0].clientX;
+          tapStartY = e.touches[0].clientY;
+        }
+      },
+      { passive: true },
+    );
+    document.addEventListener(
+      'touchend',
+      (e) => {
+        const active = document.activeElement;
+        if (!isEditableElement(active)) return;
+        const touch = e.changedTouches[0];
+        if (touch && Math.hypot(touch.clientX - tapStartX, touch.clientY - tapStartY) > 10) return;
+        const rawTarget = e.target;
+        if (!(rawTarget instanceof Element)) return;
+        if (isEditableElement(rawTarget)) return;
+        if (rawTarget.closest('button, a, input, textarea, select, [role="button"], [contenteditable], #dsh-rm-dock')) return;
+        active.blur();
+      },
+      { passive: true },
     );
 
     if (window.visualViewport) {
@@ -981,6 +1077,10 @@ declare global {
       applyViewport();
       syncWebDockState();
     },
+    setAutoCollapseOnInput(enabled: boolean) {
+      prefs.autoCollapseOnInput = enabled;
+      savePrefs(prefs);
+    },
     setSafeAreaPadding(enabled: boolean) {
       prefs.topSafePadding = enabled;
       savePrefs(prefs);
@@ -1018,6 +1118,8 @@ declare global {
         viewMode: prefs.viewMode,
         effectiveWidth: lastEffectiveWidth,
         scale: lastScale,
+        sidebarOpen: detectSidebarOpen(),
+        autoCollapseOnInput: prefs.autoCollapseOnInput,
         isNativeIos,
         themeColor: theme.color,
         isDark: theme.isDark,

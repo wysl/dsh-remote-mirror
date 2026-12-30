@@ -14,10 +14,11 @@ struct WorkspaceView: View {
     @State private var showTrackpad = false
     @State private var keepScreenAwake: Bool
 
-    // Freely placeable & persisted mini control handle (defaults to top-right edge, clear of composer & sidebar)
-    @AppStorage("dsh_rm_handle_x") private var handleXFraction: Double = 0.96
-    @AppStorage("dsh_rm_handle_y") private var handleYFraction: Double = 0.08
-    @AppStorage("dsh_rm_handle_stealth") private var stealthHandle: Bool = false
+    // Handle style: "edge" (ultra-slim 5x32 edge grip, default, zero bubble cover), "hidden" (pure gesture), "dot" (28x28)
+    @AppStorage("dsh_rm_handle_style") private var handleStyle: String = "edge"
+    @AppStorage("dsh_rm_handle_x") private var handleXFraction: Double = 0.99
+    @AppStorage("dsh_rm_handle_y") private var handleYFraction: Double = 0.78
+    @AppStorage("dsh_rm_auto_collapse_input") private var autoCollapseOnInput: Bool = true
 
     @State private var dragOffset: CGSize = .zero
     @State private var isDragging = false
@@ -55,8 +56,10 @@ struct WorkspaceView: View {
                     allowSelfSignedForTargetHost: profile.allowSelfSigned,
                     initialDesktopWidth: profile.desktopWidth,
                     initialLayoutMode: profile.layoutMode,
+                    initialAutoCollapseOnInput: autoCollapseOnInput,
                     screenSizePt: geo.size,
                     controller: webController,
+                    onOpenControls: { showControlsSheet = true },
                     onLogout: onExit
                 )
 
@@ -90,9 +93,11 @@ struct WorkspaceView: View {
                     .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
-                // Subtle mini edge control handle with full 44x44pt Apple HIG touch target
-                miniHandle(in: geo.size)
-                    .zIndex(15)
+                // Subtle mini edge control handle (can be hidden completely — right-edge swipe left always opens sheet!)
+                if handleStyle != "hidden" {
+                    miniHandle(in: geo.size)
+                        .zIndex(15)
+                }
             }
             .onChange(of: geo.size) { _, newSize in
                 webController.syncMetrics(width: newSize.width, height: newSize.height)
@@ -116,6 +121,9 @@ struct WorkspaceView: View {
             updated.keepScreenAwake = newValue
             onUpdateProfile(updated)
         }
+        .onChange(of: autoCollapseOnInput) { _, newValue in
+            webController.setAutoCollapseOnInput(newValue)
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 webController.checkHealth()
@@ -127,7 +135,8 @@ struct WorkspaceView: View {
     private func miniHandle(in size: CGSize) -> some View {
         let safeW = max(size.width, 320)
         let safeH = max(size.height, 320)
-        let marginX: CGFloat = stealthHandle ? 10 : 22
+        let isEdgeGrip = handleStyle == "edge"
+        let marginX: CGFloat = isEdgeGrip ? 8 : 22
         let marginY: CGFloat = 22
 
         let clampedX = max(marginX, min(safeW - marginX, safeW * CGFloat(handleXFraction)))
@@ -139,9 +148,9 @@ struct WorkspaceView: View {
             showControlsSheet = true
         } label: {
             Group {
-                if stealthHandle {
+                if isEdgeGrip {
                     Capsule()
-                        .fill(isDark ? Color.white.opacity(0.45) : Color.black.opacity(0.3))
+                        .fill(isDark ? Color.white.opacity(0.45) : Color.black.opacity(0.28))
                         .frame(width: 5, height: 32)
                 } else {
                     ZStack {
@@ -301,24 +310,33 @@ struct WorkspaceView: View {
                 } header: {
                     Text("视图比例")
                 } footer: {
-                    Text("\(deviceLabel) · \(isLandscape ? "横屏" : "竖屏") \(webController.effectiveWidth)px (\(pct)%) · 从屏幕左边缘右滑也可快速开关侧边栏。")
+                    Text("\(deviceLabel) · \(isLandscape ? "横屏" : "竖屏") \(webController.effectiveWidth)px (\(pct)%) · 侧栏\(webController.sidebarOpen ? "已展开" : "已收起，阅读字号已自动放大")。左边缘右滑开关侧栏，右边缘左滑呼出本面板。")
                 }
 
                 // Control Handle & Display Settings
-                Section("控制钮与屏幕") {
-                    Picker("默认角落", selection: Binding(
-                        get: { currentCornerTag() },
-                        set: { applyCornerTag($0) }
-                    )) {
-                        Text("左上").tag("tl")
-                        Text("右上").tag("tr")
-                        Text("左下").tag("bl")
-                        Text("右下").tag("br")
+                Section("控制钮与体验") {
+                    Toggle(isOn: $autoCollapseOnInput) {
+                        Label("打字时自动收起侧栏（放大阅读）", systemImage: "keyboard.chevron.compact.down")
+                    }
+
+                    Picker("悬浮控制钮", selection: $handleStyle) {
+                        Text("极简贴边条").tag("edge")
+                        Text("隐藏(右滑呼出)").tag("hidden")
+                        Text("悬浮圆点").tag("dot")
                     }
                     .pickerStyle(.segmented)
 
-                    Toggle(isOn: $stealthHandle) {
-                        Label("极简贴边条（隐藏圆点）", systemImage: "minus")
+                    if handleStyle != "hidden" {
+                        Picker("停靠角落", selection: Binding(
+                            get: { currentCornerTag() },
+                            set: { applyCornerTag($0) }
+                        )) {
+                            Text("左上").tag("tl")
+                            Text("右上").tag("tr")
+                            Text("左下").tag("bl")
+                            Text("右下").tag("br")
+                        }
+                        .pickerStyle(.segmented)
                     }
 
                     Toggle(isOn: $keepScreenAwake) {
