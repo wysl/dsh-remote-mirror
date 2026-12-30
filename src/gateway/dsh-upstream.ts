@@ -111,6 +111,8 @@ function findValidEntryUrl(entries: unknown[], origin: URL): string | undefined 
 
 export class DshUpstreamResolver {
   private cached: { originHref: string; cookie: string | null; mintedAt: number } | null = null;
+  private inflight: { originHref: string; generation: number; promise: Promise<string | null> } | null = null;
+  private generation = 0;
   private ctx?: CordisLike;
 
   constructor(
@@ -122,11 +124,13 @@ export class DshUpstreamResolver {
 
   bindContext(ctx: CordisLike): void {
     this.ctx = ctx;
-    this.cached = null;
+    this.invalidate();
   }
 
   invalidate(): void {
+    this.generation += 1;
     this.cached = null;
+    this.inflight = null;
   }
 
   getOriginSync(): URL | null {
@@ -176,10 +180,30 @@ export class DshUpstreamResolver {
       };
     }
 
-    const cookie = await this.mintDshCookie(origin, signal);
-    if (cookie) {
-      this.cached = { originHref: origin.href, cookie, mintedAt: Date.now() };
+    // Deduplicate concurrent cookie-minting requests (e.g. plugin SSE + /state firing simultaneously)
+    const gen = this.generation;
+    let mintPromise: Promise<string | null>;
+    if (this.inflight && this.inflight.originHref === origin.href && this.inflight.generation === gen) {
+      mintPromise = this.inflight.promise;
+    } else {
+      const p = this.mintDshCookie(origin)
+        .catch(() => null)
+        .then((minted) => {
+          if (this.generation === gen && minted) {
+            this.cached = { originHref: origin.href, cookie: minted, mintedAt: Date.now() };
+          }
+          return minted;
+        })
+        .finally(() => {
+          if (this.inflight?.promise === p) {
+            this.inflight = null;
+          }
+        });
+      this.inflight = { originHref: origin.href, generation: gen, promise: p };
+      mintPromise = p;
     }
+
+    const cookie = await mintPromise;
     return {
       origin,
       cookie,

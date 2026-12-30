@@ -59,6 +59,15 @@ const BLOCKED_PROXY_PREFIXES = [
   '/ds-harness-remote',
 ];
 
+// Read-only probe endpoints that ds-harness-remote's client fetch hook queries before
+// falling through to normal plugin routes (/dsh-todo/api/*, /dsh-design-studio/api/*, etc.).
+// Blocking these causes ds-harness-remote to return synthetic 403s for all third-party plugins.
+const ALLOWED_DS_REMOTE_READONLY_PATHS = new Set([
+  '/ds-harness-remote/plugin.route.resolve',
+  '/ds-harness-remote/status',
+  '/ds-harness-remote/status.events',
+]);
+
 function isPrivateOrLoopbackIp(raw: string | undefined): boolean {
   if (!raw) return false;
   const ip = raw.replace(/^::ffff:/i, '').trim().toLowerCase();
@@ -111,6 +120,9 @@ function isSafeProxyPath(rawPathname: string, searchParams: URLSearchParams): bo
   const segments = normalized.split('/');
   if (segments.some((s) => s === '.' || s === '..')) return false;
   const lower = normalized.toLowerCase();
+  if (ALLOWED_DS_REMOTE_READONLY_PATHS.has(lower)) {
+    return true;
+  }
   for (const blocked of BLOCKED_PROXY_PREFIXES) {
     if (lower === blocked || lower.startsWith(`${blocked}/`)) {
       return false;
@@ -163,12 +175,194 @@ function sendHtml(res: ServerResponse, status: number, html: string): void {
   res.end(html);
 }
 
+function isPluginApiHtmlPath(pathname: string): boolean {
+  const lower = pathname.toLowerCase();
+  if (lower.startsWith('/api/') || lower.startsWith('/plugins/')) return true;
+  if (/^\/dsh-[a-z0-9_-]+\//i.test(lower)) return true;
+  return false;
+}
+
+/**
+ * Inline bootstrap executed synchronously at the very top of <head> BEFORE any DSH module runs.
+ * Bridges DSH's isolated plugin script realms (`<iframe hidden data-realm="...">` created by
+ * `@deepseek-ai/dsh-client-script-realm-iframe`) onto the authenticated top-level origin so
+ * iOS Safari / WKWebView sends the gateway session cookie (`__dsh_rm_sess`) on plugin `fetch()`,
+ * `EventSource`, `XMLHttpRequest`, and `WebSocket` calls, and sees the true `https:` location
+ * instead of `about:blank` (fixing 便签墙, 设计工作台, 影音架, 插件市场, Skills Manager, etc.).
+ */
+function buildRealmIframeBridgeInlineScript(): string {
+  return `(function(){
+  if(typeof window==="undefined"||typeof document==="undefined"||window.__DSH_RM_REALM_BRIDGE__)return;
+  window.__DSH_RM_REALM_BRIDGE__=true;
+  var topWin=window;
+  var patched=typeof WeakSet==="function"?new WeakSet():null;
+  function isRealmIframe(node){
+    if(!node||node.nodeType!==1||node.tagName!=="IFRAME")return false;
+    if(node.hasAttribute("sandbox")||node.hasAttribute("srcdoc"))return false;
+    var hasMark=node.hasAttribute("data-realm")||/^realm-iframe-/.test(node.getAttribute("name")||"");
+    if(!hasMark)return false;
+    var src=node.getAttribute("src");
+    return !src||src==="about:blank";
+  }
+  function resolveTopUrl(raw){
+    try{return new topWin.URL(String(raw),topWin.document.baseURI||topWin.location.href);}
+    catch(_){return null;}
+  }
+  function bridgeRealm(frame){
+    if(!isRealmIframe(frame))return;
+    try{
+      var doc=frame.contentDocument;
+      var win=frame.contentWindow;
+      if(!doc||!win)return;
+      if(patched&&patched.has(win))return;
+      var topHref=topWin.document.baseURI||topWin.location.href;
+      if(doc.URL==="about:blank"&&(!doc.body||doc.body.childNodes.length===0)&&(!doc.head||doc.head.childNodes.length===0)){
+        try{
+          doc.open();
+          doc.write("<!doctype html><html><head></head><body></body></html>");
+          doc.close();
+        }catch(_){}
+      }
+      doc=frame.contentDocument;
+      win=frame.contentWindow;
+      if(!doc||!win)return;
+      if(patched)patched.add(win);
+      if(doc.head&&!doc.head.querySelector("base")){
+        var base=doc.createElement("base");
+        base.href=topHref;
+        doc.head.insertBefore(base,doc.head.firstChild);
+      }
+      win.fetch=function bridgedFetch(input,init){
+        var rawUrl;
+        var baseInit={};
+        if(typeof input==="string"){
+          rawUrl=input;
+        }else if(input&&typeof input==="object"&&typeof input.href==="string"&&!("method" in input)){
+          rawUrl=input.href;
+        }else if(input&&typeof input==="object"&&typeof input.url==="string"){
+          rawUrl=input.url;
+          baseInit={
+            method:input.method,
+            headers:input.headers,
+            credentials:input.credentials,
+            cache:input.cache,
+            redirect:input.redirect,
+            referrer:input.referrer,
+            integrity:input.integrity,
+            keepalive:input.keepalive,
+            mode:input.mode,
+            signal:input.signal
+          };
+          if(input.body!=null&&input.method!=="GET"&&input.method!=="HEAD"){
+            baseInit.body=input.body;
+          }
+        }else{
+          rawUrl=String(input);
+        }
+        var merged={};
+        var k;
+        for(k in baseInit){if(baseInit[k]!==undefined)merged[k]=baseInit[k];}
+        if(init&&typeof init==="object"){
+          for(k in init){if(init[k]!==undefined)merged[k]=init[k];}
+        }
+        if(merged.headers&&!(merged.headers instanceof topWin.Headers)&&typeof merged.headers.forEach==="function"){
+          var h=new topWin.Headers();
+          merged.headers.forEach(function(v,n){h.append(n,v);});
+          merged.headers=h;
+        }
+        if(merged.signal&&!(merged.signal instanceof topWin.AbortSignal)){
+          var origSig=merged.signal;
+          var ac=new topWin.AbortController();
+          if(origSig.aborted){ac.abort(origSig.reason);}
+          else if(typeof origSig.addEventListener==="function"){
+            origSig.addEventListener("abort",function(){ac.abort(origSig.reason);},{once:true});
+          }
+          merged.signal=ac.signal;
+        }
+        if(merged.body&&typeof merged.body==="object"&&!(merged.body instanceof topWin.URLSearchParams)&&merged.body.constructor&&merged.body.constructor.name==="URLSearchParams"&&typeof merged.body.toString==="function"){
+          merged.body=new topWin.URLSearchParams(merged.body.toString());
+        }
+        var parsed=resolveTopUrl(rawUrl);
+        var finalUrl=parsed?parsed.href:rawUrl;
+        if(parsed&&parsed.origin===topWin.location.origin&&merged.credentials!=="omit"){
+          merged.credentials="include";
+        }
+        return topWin.fetch(finalUrl,merged);
+      };
+      if(typeof topWin.EventSource==="function"&&("EventSource" in win)){
+        var TopES=topWin.EventSource;
+        var BridgedES=function EventSource(url,esInit){
+          var parsed=resolveTopUrl(url);
+          var finalUrl=parsed?parsed.href:String(url);
+          var opts=esInit;
+          if(parsed&&parsed.origin===topWin.location.origin&&(!esInit||esInit.withCredentials===undefined)){
+            opts={withCredentials:true};
+          }
+          return new TopES(finalUrl,opts);
+        };
+        BridgedES.CONNECTING=TopES.CONNECTING;
+        BridgedES.OPEN=TopES.OPEN;
+        BridgedES.CLOSED=TopES.CLOSED;
+        BridgedES.prototype=TopES.prototype;
+        win.EventSource=BridgedES;
+      }
+      if(typeof topWin.XMLHttpRequest==="function"&&("XMLHttpRequest" in win)){
+        win.XMLHttpRequest=topWin.XMLHttpRequest;
+      }
+      if(typeof topWin.WebSocket==="function"&&("WebSocket" in win)){
+        win.WebSocket=topWin.WebSocket;
+      }
+    }catch(_){}
+  }
+  function scanNode(node){
+    if(!node||node.nodeType!==1)return;
+    if(node.tagName==="IFRAME"){bridgeRealm(node);return;}
+    if(typeof node.querySelectorAll==="function"){
+      var list=node.querySelectorAll("iframe[data-realm],iframe[name^='realm-iframe-']");
+      for(var i=0;i<list.length;i++)bridgeRealm(list[i]);
+    }
+  }
+  var origAppend=Element.prototype.append;
+  if(typeof origAppend==="function"){
+    Element.prototype.append=function(){
+      var r=origAppend.apply(this,arguments);
+      for(var i=0;i<arguments.length;i++)scanNode(arguments[i]);
+      return r;
+    };
+  }
+  var origAppendChild=Node.prototype.appendChild;
+  if(typeof origAppendChild==="function"){
+    Node.prototype.appendChild=function(child){
+      var r=origAppendChild.call(this,child);
+      scanNode(child);
+      return r;
+    };
+  }
+  var origInsertBefore=Node.prototype.insertBefore;
+  if(typeof origInsertBefore==="function"){
+    Node.prototype.insertBefore=function(child,ref){
+      var r=origInsertBefore.call(this,child,ref);
+      scanNode(child);
+      return r;
+    };
+  }
+  if(typeof MutationObserver==="function"&&document.documentElement){
+    new MutationObserver(function(muts){
+      for(var i=0;i<muts.length;i++){
+        var added=muts[i].addedNodes;
+        for(var j=0;j<added.length;j++)scanNode(added[j]);
+      }
+    }).observe(document.documentElement,{childList:true,subtree:true});
+  }
+})();`;
+}
+
 function buildMirrorInjection(config: GatewayConfig): string {
   const boot = JSON.stringify({
     desktopViewportWidth: config.desktopViewportWidth || 1366,
     healthPath: '/__dsh_remote/health',
     logoutPath: '/__auth/logout',
-    version: '0.1.0',
+    version: '0.4.4',
   });
   return [
     `<!-- dsh-remote-mirror iOS 26/27 & Full PC Layout Layer -->`,
@@ -178,7 +372,7 @@ function buildMirrorInjection(config: GatewayConfig): string {
     `<meta name="apple-mobile-web-app-title" content="DSH Remote" />`,
     `<link rel="manifest" href="/__dsh_remote/manifest.webmanifest" />`,
     `<link rel="apple-touch-icon" href="/__dsh_remote/icon.svg" />`,
-    `<script>window.__DSH_REMOTE_MIRROR__=${boot};</script>`,
+    `<script>window.__DSH_REMOTE_MIRROR__=${boot};${buildRealmIframeBridgeInlineScript()}</script>`,
     `<script src="/__dsh_remote/mirror.js" defer></script>`,
   ].join('\n');
 }
@@ -201,6 +395,8 @@ export class RemoteMirrorGateway {
   private server: http.Server | https.Server | null = null;
   private wss: WebSocketServer | null = null;
   private tlsCreds: ResolvedTlsCredentials | null = null;
+  private httpAgent: http.Agent | null = null;
+  private httpsAgent: https.Agent | null = null;
   private lastError: string | null = null;
   private actualPort: number;
   private readonly assetDir: string;
@@ -287,6 +483,8 @@ export class RemoteMirrorGateway {
       throw err;
     }
 
+    this.httpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 30_000 });
+    this.httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 30_000 });
     this.wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD_BYTES });
     const handler = (req: IncomingMessage, res: ServerResponse) => {
       void this.handleHttpRequest(req, res).catch((err) => {
@@ -348,8 +546,15 @@ export class RemoteMirrorGateway {
   async stop(): Promise<void> {
     const wss = this.wss;
     const srv = this.server;
+    const httpAgent = this.httpAgent;
+    const httpsAgent = this.httpsAgent;
     this.wss = null;
     this.server = null;
+    this.httpAgent = null;
+    this.httpsAgent = null;
+
+    httpAgent?.destroy();
+    httpsAgent?.destroy();
 
     if (wss) {
       for (const client of wss.clients) {
@@ -480,8 +685,15 @@ export class RemoteMirrorGateway {
 
   private isSameOriginMutation(req: IncomingMessage): boolean {
     const method = (req.method || 'GET').toUpperCase();
-    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
     const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    const secFetchMode = String(req.headers['sec-fetch-mode'] || '').toLowerCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+      // Defense-in-depth: block cross-site subresource/fetch reads at the gateway before stripping Sec-Fetch-* to loopback
+      if (secFetchSite === 'cross-site' && secFetchMode && secFetchMode !== 'navigate') {
+        return false;
+      }
+      return true;
+    }
     if (secFetchSite === 'cross-site') return false;
     const originHeader = req.headers.origin;
     if (originHeader) {
@@ -829,180 +1041,258 @@ self.addEventListener('fetch', () => {});
       return;
     }
 
-    const upstreamUrl = new URL(urlObj.pathname + urlObj.search, target.origin);
-    const headers: Record<string, string | string[]> = {};
-    for (const [key, val] of Object.entries(req.headers)) {
-      if (!val) continue;
-      const lower = key.toLowerCase();
-      if (HOP_BY_HOP_HEADERS.has(lower)) continue;
-      if (
-        lower === 'host' ||
-        lower === 'origin' ||
-        lower === 'referer' ||
-        lower === 'cookie' ||
-        lower === 'authorization' ||
-        lower === 'forwarded' ||
-        lower.startsWith('x-forwarded-')
-      ) {
-        continue;
-      }
-      headers[lower] = val;
-    }
-
-    headers.host = target.origin.host;
-    if (req.headers.origin) {
-      headers.origin = target.origin.origin;
-    }
-    if (req.headers.referer) {
-      try {
-        const ref = new URL(String(req.headers.referer));
-        headers.referer = new URL(ref.pathname + ref.search, target.origin).href;
-      } catch {
-        // omit invalid referer
-      }
-    }
-
-    // Attach DSH's minted loopback cookie (never leak remote gateway cookie to DSH)
-    if (target.cookie) {
-      headers.cookie = target.cookie;
-    } else {
-      const passthroughCookies = stripSessionCookie(req.headers.cookie);
-      if (passthroughCookies) headers.cookie = passthroughCookies;
-    }
-
-    // Request uncompressed HTML on document navigation so we can cleanly inject the iOS/PC mirror script
+    const method = (req.method || 'GET').toUpperCase();
+    const isIdempotentRead = method === 'GET' || method === 'HEAD';
     const accept = String(req.headers.accept || '');
-    const mayBeHtmlDoc = req.method === 'GET' && (accept.includes('text/html') || urlObj.pathname === '/' || urlObj.pathname.endsWith('.html'));
-    if (mayBeHtmlDoc) {
-      headers['accept-encoding'] = 'identity';
-    }
+    const mayBeSpaHtmlDoc =
+      method === 'GET' &&
+      !isPluginApiHtmlPath(urlObj.pathname) &&
+      (accept.includes('text/html') || urlObj.pathname === '/' || urlObj.pathname.endsWith('.html'));
 
-    const transport = target.origin.protocol === 'https:' ? https : http;
-    await new Promise<void>((resolveProxy, rejectProxy) => {
-      const upstreamReq = transport.request(
-        {
-          protocol: target.origin.protocol,
-          hostname: target.origin.hostname,
-          port: target.origin.port || (target.origin.protocol === 'https:' ? 443 : 80),
-          method: req.method,
-          path: upstreamUrl.pathname + upstreamUrl.search,
-          headers,
-        },
-        (upstreamRes) => {
-          // If upstream rejected auth, invalidate cached DSH cookie for next call
-          if (upstreamRes.statusCode === 401 || upstreamRes.statusCode === 403) {
-            this.upstream.invalidate();
-          }
+    const buildUpstreamHeaders = (resolvedTarget: { origin: URL; cookie: string | null }): Record<string, string | string[]> => {
+      const headers: Record<string, string | string[]> = {};
+      for (const [key, val] of Object.entries(req.headers)) {
+        if (!val) continue;
+        const lower = key.toLowerCase();
+        if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+        if (
+          lower === 'host' ||
+          lower === 'origin' ||
+          lower === 'referer' ||
+          lower === 'cookie' ||
+          lower === 'authorization' ||
+          lower === 'forwarded' ||
+          lower.startsWith('x-forwarded-') ||
+          // Gateway already enforced Host/Same-Origin/Session auth; never leak mobile Sec-Fetch-* to loopback DSH
+          lower.startsWith('sec-fetch-')
+        ) {
+          continue;
+        }
+        // Prevent 304 Not Modified on SPA HTML documents so mobile WKWebView always receives fresh injected scripts
+        if (mayBeSpaHtmlDoc && (lower === 'if-none-match' || lower === 'if-modified-since')) {
+          continue;
+        }
+        headers[lower] = val;
+      }
 
-          const contentType = String(upstreamRes.headers['content-type'] || '');
-          const isHtml = contentType.toLowerCase().includes('text/html');
-          const contentEncoding = String(upstreamRes.headers['content-encoding'] || '').toLowerCase();
+      headers.host = resolvedTarget.origin.host;
+      if (req.headers.origin) {
+        headers.origin = resolvedTarget.origin.origin;
+      }
+      if (req.headers.referer) {
+        try {
+          const ref = new URL(String(req.headers.referer));
+          headers.referer = new URL(ref.pathname + ref.search, resolvedTarget.origin).href;
+        } catch {
+          // omit invalid referer
+        }
+      }
 
-          const outHeaders: Record<string, string | string[]> = {};
-          for (const [k, v] of Object.entries(upstreamRes.headers)) {
-            if (v === undefined) continue;
-            const lower = k.toLowerCase();
-            if (HOP_BY_HOP_HEADERS.has(lower)) continue;
-            if (lower === 'set-cookie') {
-              // Never let upstream loopback Set-Cookie interfere with our single-port gateway session
-              continue;
+      // Attach DSH's minted loopback cookie (never leak remote gateway cookie to DSH)
+      if (resolvedTarget.cookie) {
+        headers.cookie = resolvedTarget.cookie;
+      } else {
+        const passthroughCookies = stripSessionCookie(req.headers.cookie);
+        if (passthroughCookies) headers.cookie = passthroughCookies;
+      }
+
+      // Request uncompressed HTML on SPA document navigation so we can cleanly inject the iOS/PC mirror script
+      if (mayBeSpaHtmlDoc) {
+        headers['accept-encoding'] = 'identity';
+      }
+      return headers;
+    };
+
+    const forwardOnce = async (
+      resolvedTarget: { origin: URL; cookie: string | null },
+      canRetryAuth: boolean,
+    ): Promise<void> => {
+      const upstreamUrl = new URL(urlObj.pathname + urlObj.search, resolvedTarget.origin);
+      const headers = buildUpstreamHeaders(resolvedTarget);
+      const isHttps = resolvedTarget.origin.protocol === 'https:';
+      const transport = isHttps ? https : http;
+      const agent = isHttps ? this.httpsAgent ?? undefined : this.httpAgent ?? undefined;
+
+      let retryRequested = false;
+
+      await new Promise<void>((resolveProxy, rejectProxy) => {
+        const upstreamReq = transport.request(
+          {
+            protocol: resolvedTarget.origin.protocol,
+            hostname: resolvedTarget.origin.hostname,
+            port: resolvedTarget.origin.port || (isHttps ? 443 : 80),
+            method,
+            path: upstreamUrl.pathname + upstreamUrl.search,
+            headers,
+            agent,
+          },
+          (upstreamRes) => {
+            const status = upstreamRes.statusCode || 200;
+
+            // On upstream 401 for idempotent reads, transparently invalidate & re-mint DSH cookie and retry once
+            if (status === 401 && canRetryAuth && !res.headersSent) {
+              this.upstream.invalidate();
+              retryRequested = true;
+              upstreamRes.resume();
+              upstreamRes.once('end', () => resolveProxy());
+              upstreamRes.once('error', () => resolveProxy());
+              return;
             }
-            if (lower === 'location' && typeof v === 'string') {
-              // Rewrite absolute loopback redirect back to relative path
-              if (v.startsWith(target.origin.origin)) {
-                outHeaders[lower] = v.slice(target.origin.origin.length) || '/';
-              } else {
-                outHeaders[lower] = v;
+
+            // If upstream rejected auth, invalidate cached DSH cookie and log secret-free diagnostics
+            if (status === 401 || status === 403) {
+              this.upstream.invalidate();
+              this.logger?.warn?.(
+                `[dsh-remote-mirror] Upstream auth rejected (${status}) for ${method} ${urlObj.pathname} (hasUpstreamCookie=${Boolean(resolvedTarget.cookie)}, hadOrigin=${Boolean(req.headers.origin)}, secFetchSite=${String(req.headers['sec-fetch-site'] || '-')})`,
+              );
+            }
+
+            const contentType = String(upstreamRes.headers['content-type'] || '');
+            const isHtml = contentType.toLowerCase().includes('text/html');
+            const shouldInjectHtml = isHtml && mayBeSpaHtmlDoc;
+            const isEventStream = contentType.toLowerCase().includes('text/event-stream');
+            const contentEncoding = String(upstreamRes.headers['content-encoding'] || '').toLowerCase();
+
+            const outHeaders: Record<string, string | string[]> = {};
+            for (const [k, v] of Object.entries(upstreamRes.headers)) {
+              if (v === undefined) continue;
+              const lower = k.toLowerCase();
+              if (HOP_BY_HOP_HEADERS.has(lower)) continue;
+              if (lower === 'set-cookie') {
+                // Never let upstream loopback Set-Cookie interfere with our single-port gateway session
+                continue;
               }
-              continue;
-            }
-            // Strip upstream CSP on injected HTML so /__dsh_remote/mirror.js is not blocked
-            if (isHtml && (lower === 'content-security-policy' || lower === 'content-length')) {
-              continue;
-            }
-            outHeaders[lower] = v;
-          }
-
-          const declaredLen = Number(upstreamRes.headers['content-length'] || 0);
-          const canBufferHtml =
-            isHtml &&
-            (!contentEncoding || contentEncoding === 'identity') &&
-            (!Number.isFinite(declaredLen) || declaredLen <= MAX_HTML_INJECT_BYTES);
-
-          if (canBufferHtml) {
-            const chunks: Buffer[] = [];
-            let bufferedBytes = 0;
-            let overflowed = false;
-            upstreamRes.on('data', (c) => {
-              const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
-              if (overflowed) {
-                res.write(buf);
-                return;
+              if (lower === 'location' && typeof v === 'string') {
+                // Rewrite absolute loopback redirect back to relative path
+                if (v.startsWith(resolvedTarget.origin.origin)) {
+                  outHeaders[lower] = v.slice(resolvedTarget.origin.origin.length) || '/';
+                } else {
+                  outHeaders[lower] = v;
+                }
+                continue;
               }
-              bufferedBytes += buf.length;
-              if (bufferedBytes > MAX_HTML_INJECT_BYTES) {
-                overflowed = true;
-                res.statusCode = upstreamRes.statusCode || 200;
+              // Strip upstream CSP & caching validators on injected SPA HTML so mirror.js & realm bridge stay fresh
+              if (
+                shouldInjectHtml &&
+                (lower === 'content-security-policy' ||
+                  lower === 'content-length' ||
+                  lower === 'etag' ||
+                  lower === 'last-modified')
+              ) {
+                continue;
+              }
+              outHeaders[lower] = v;
+            }
+            if (shouldInjectHtml) {
+              outHeaders['cache-control'] = 'no-cache';
+            }
+
+            const declaredLen = Number(upstreamRes.headers['content-length'] || 0);
+            const canBufferHtml =
+              shouldInjectHtml &&
+              (!contentEncoding || contentEncoding === 'identity') &&
+              (!Number.isFinite(declaredLen) || declaredLen <= MAX_HTML_INJECT_BYTES);
+
+            if (canBufferHtml) {
+              const chunks: Buffer[] = [];
+              let bufferedBytes = 0;
+              let overflowed = false;
+              upstreamRes.on('data', (c) => {
+                const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+                if (overflowed) {
+                  res.write(buf);
+                  return;
+                }
+                bufferedBytes += buf.length;
+                if (bufferedBytes > MAX_HTML_INJECT_BYTES) {
+                  overflowed = true;
+                  res.statusCode = status;
+                  for (const [k, v] of Object.entries(outHeaders)) {
+                    res.setHeader(k, v);
+                  }
+                  for (const prev of chunks) res.write(prev);
+                  chunks.length = 0;
+                  res.write(buf);
+                  return;
+                }
+                chunks.push(buf);
+              });
+              upstreamRes.on('end', () => {
+                if (overflowed) {
+                  res.end();
+                  resolveProxy();
+                  return;
+                }
+                const rawHtml = Buffer.concat(chunks).toString('utf8');
+                const injected = injectMirrorIntoHtml(rawHtml, this.config);
+                res.statusCode = status;
                 for (const [k, v] of Object.entries(outHeaders)) {
                   res.setHeader(k, v);
                 }
-                for (const prev of chunks) res.write(prev);
-                chunks.length = 0;
-                res.write(buf);
-                return;
-              }
-              chunks.push(buf);
-            });
-            upstreamRes.on('end', () => {
-              if (overflowed) {
-                res.end();
+                res.setHeader('content-length', Buffer.byteLength(injected));
+                res.end(injected);
                 resolveProxy();
-                return;
-              }
-              const rawHtml = Buffer.concat(chunks).toString('utf8');
-              const injected = injectMirrorIntoHtml(rawHtml, this.config);
-              res.statusCode = upstreamRes.statusCode || 200;
-              for (const [k, v] of Object.entries(outHeaders)) {
-                res.setHeader(k, v);
-              }
-              res.setHeader('content-length', Buffer.byteLength(injected));
-              res.end(injected);
-              resolveProxy();
-            });
+              });
+              upstreamRes.on('error', rejectProxy);
+              return;
+            }
+
+            res.statusCode = status;
+            for (const [k, v] of Object.entries(outHeaders)) {
+              res.setHeader(k, v);
+            }
+            if (isEventStream && typeof res.flushHeaders === 'function') {
+              res.flushHeaders();
+            }
+            upstreamRes.pipe(res);
+            upstreamRes.on('end', () => resolveProxy());
             upstreamRes.on('error', rejectProxy);
-            return;
-          }
+          },
+        );
 
-          res.statusCode = upstreamRes.statusCode || 200;
-          for (const [k, v] of Object.entries(outHeaders)) {
-            res.setHeader(k, v);
+        // Abort upstream request promptly if mobile client disconnects mid-request
+        const onClientClose = () => {
+          if (!res.writableEnded) {
+            upstreamReq.destroy();
+            resolveProxy();
           }
-          upstreamRes.pipe(res);
-          upstreamRes.on('end', () => resolveProxy());
-          upstreamRes.on('error', rejectProxy);
-        },
-      );
+        };
+        req.once('aborted', onClientClose);
+        res.once('close', onClientClose);
 
-      // Abort upstream request promptly if mobile client disconnects mid-request
-      const onClientClose = () => {
-        if (!res.writableEnded) {
-          upstreamReq.destroy();
+        upstreamReq.on('error', (err) => {
+          req.off('aborted', onClientClose);
+          res.off('close', onClientClose);
+          this.logger?.warn?.('[dsh-remote-mirror] Upstream HTTP proxy error:', err.message);
+          if (!res.writableEnded) {
+            sendJson(res, 502, { ok: false, error: 'Upstream unavailable' });
+          }
           resolveProxy();
-        }
-      };
-      req.once('aborted', onClientClose);
-      res.once('close', onClientClose);
+        });
 
-      upstreamReq.on('error', (err) => {
-        this.logger?.warn?.('[dsh-remote-mirror] Upstream HTTP proxy error:', err.message);
-        if (!res.writableEnded) {
-          sendJson(res, 502, { ok: false, error: 'Upstream unavailable' });
+        upstreamReq.once('close', () => {
+          req.off('aborted', onClientClose);
+          res.off('close', onClientClose);
+        });
+
+        if (isIdempotentRead) {
+          upstreamReq.end();
+        } else {
+          req.pipe(upstreamReq);
         }
-        resolveProxy();
       });
 
-      req.pipe(upstreamReq);
-    });
+      if (retryRequested && !res.writableEnded) {
+        const refreshed = await this.upstream.resolve();
+        if (refreshed) {
+          await forwardOnce(refreshed, false);
+        } else if (!res.writableEnded) {
+          sendJson(res, 503, { ok: false, error: 'Upstream unavailable after auth retry' });
+        }
+      }
+    };
+
+    await forwardOnce(target, isIdempotentRead);
   }
 
   private async handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {

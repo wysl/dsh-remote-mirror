@@ -4,6 +4,7 @@ import https from 'node:https';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import vm from 'node:vm';
 import { WebSocketServer, WebSocket } from 'ws';
 import { generateTotpCode } from '../src/security/crypto.js';
 import { AuthStore } from '../src/security/state.js';
@@ -63,15 +64,35 @@ describe('DSH Remote Mirror single-port HTTPS + WS gateway', () => {
     // Start a mock DSH local loopback server (HTTP + WebSocket)
     mockUpstreamServer = http.createServer((req, res) => {
       if (req.url === '/') {
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        if (req.headers['if-none-match']) {
+          res.writeHead(304);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', etag: '"dsh-v1"' });
         res.end(
           '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>DSH PC</title></head><body><div id="pc-root">Full PC Workspace</div></body></html>',
         );
         return;
       }
+      if (req.url === '/ds-harness-remote/plugin.route.resolve') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: null }));
+        return;
+      }
+      if (req.url === '/ds-harness-remote/status') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, result: { mode: 'local' } }));
+        return;
+      }
+      if (req.url?.startsWith('/dsh-design-studio/api/bundle')) {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+        res.end('<!doctype html><html><head><title>Preview</title></head><body>Preview Canvas</body></html>');
+        return;
+      }
       if (req.url === '/api/ping') {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, hostSeen: req.headers.host }));
+        res.end(JSON.stringify({ ok: true, hostSeen: req.headers.host, secFetchSiteSeen: req.headers['sec-fetch-site'] || null }));
         return;
       }
       res.writeHead(404);
@@ -434,5 +455,297 @@ describe('DSH Remote Mirror single-port HTTPS + WS gateway', () => {
       body: JSON.stringify({ port: 9999 }),
     });
     expect(doubleSlashAttempt.status).toBe(403);
+  });
+
+  it('strips Sec-Fetch-* on loopback proxy, retries GET once after upstream 401, and deduplicates concurrent mints', async () => {
+    // 1. Sec-Fetch-Site is stripped before forwarding to loopback DSH so plugin GET routes never hit false 403
+    const fresh = authStore.createPairingTicket('PluginTest');
+    authStore.clearFailures('127.0.0.1');
+    const paired = await httpsRequest(gwPort, '/__auth/pair', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ pin: fresh.pin }),
+    });
+    expect(paired.status).toBe(200);
+    const cookieHeader = (Array.isArray(paired.headers['set-cookie'])
+      ? paired.headers['set-cookie'][0]
+      : paired.headers['set-cookie'] || ''
+    ).split(';')[0];
+
+    const pingRes = await httpsRequest(gwPort, '/api/ping', {
+      headers: {
+        cookie: cookieHeader,
+        'sec-fetch-site': 'cross-site',
+        'sec-fetch-mode': 'navigate',
+      },
+    });
+    expect(pingRes.status).toBe(200);
+    const pingBody = JSON.parse(pingRes.body) as { ok: boolean; secFetchSiteSeen: string | null };
+    expect(pingBody.ok).toBe(true);
+    expect(pingBody.secFetchSiteSeen).toBeNull();
+
+    // Cross-site non-navigation subresource GET must be blocked at the gateway (403)
+    const crossSiteSubresource = await httpsRequest(gwPort, '/api/ping', {
+      headers: {
+        cookie: cookieHeader,
+        'sec-fetch-site': 'cross-site',
+        'sec-fetch-mode': 'cors',
+      },
+    });
+    expect(crossSiteSubresource.status).toBe(403);
+
+    // 2. Transparent retry on upstream 401 + concurrent cookie mint deduplication
+    let mintCalls = 0;
+    let stateHits = 0;
+    const retryUpstream = http.createServer((req, res) => {
+      if (req.url === '/?token=tok123') {
+        mintCalls += 1;
+        res.writeHead(303, {
+          location: './',
+          'set-cookie': `dsh-auth-test=cookie-${mintCalls}; Path=/; HttpOnly`,
+        });
+        res.end();
+        return;
+      }
+      if (req.url === '/dsh-todo/api/state') {
+        stateHits += 1;
+        // Reject the 1st cookie with 401 (simulating stale/disposed peer), accept the re-minted 2nd cookie
+        if (req.headers.cookie === 'dsh-auth-test=cookie-1') {
+          res.writeHead(401, { 'content-type': 'text/plain' });
+          res.end('unauthorized');
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, cookieSeen: req.headers.cookie }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise<void>((r) => retryUpstream.listen(0, '127.0.0.1', () => r()));
+    const rAddr = retryUpstream.address();
+    const rPort = typeof rAddr === 'object' && rAddr ? rAddr.port : 0;
+    const rOrigin = `http://127.0.0.1:${rPort}`;
+
+    const mockCtx = {
+      webServer: { getOrigin: () => rOrigin },
+      connection: {
+        admit: ({ headers }: { headers: Record<string, string> }) =>
+          headers.cookie?.startsWith('dsh-auth-test=') ? { peer: { signal: { aborted: false } } } : { rejection: 401 },
+      },
+      emit(...args: unknown[]) {
+        const event = args[1];
+        const entries = args[3];
+        if (event === 'webserver/entry-url' && Array.isArray(entries)) {
+          entries.push({ url: `${rOrigin}/?token=tok123` });
+        }
+      },
+    };
+    const resolver = new DshUpstreamResolver(mockCtx);
+
+    // Concurrent resolves should share a single mint call
+    const [r1, r2, r3] = await Promise.all([resolver.resolve(), resolver.resolve(), resolver.resolve()]);
+    expect(mintCalls).toBe(1);
+    expect(r1?.cookie).toBe('dsh-auth-test=cookie-1');
+    expect(r2?.cookie).toBe('dsh-auth-test=cookie-1');
+    expect(r3?.cookie).toBe('dsh-auth-test=cookie-1');
+
+    // Now test gateway transparent retry when cookie-1 returns 401
+    const retryDir = mkdtempSync(join(tmpdir(), 'dsh-rm-retry-'));
+    const retryStore = new AuthStore(retryDir);
+    retryStore.setPassword('RetryPass#2026');
+    const retrySess = retryStore.createSession({ label: 'Phone', userAgent: 'iOS', ip: '127.0.0.1', ttlDays: 7 });
+    const retryGw = new RemoteMirrorGateway(
+      normalizeConfig({
+        enabled: true,
+        bindHost: '127.0.0.1',
+        port: 0,
+        tlsMode: 'self-signed',
+        dataDir: retryDir,
+      }),
+      retryStore,
+      resolver,
+    );
+    await retryGw.start();
+    try {
+      const stateRes = await httpsRequest(retryGw.getPort(), '/dsh-todo/api/state', {
+        headers: { cookie: `__dsh_rm_sess=${retrySess.cookieValue}` },
+      });
+      expect(stateRes.status).toBe(200);
+      expect(stateHits).toBe(2);
+      expect(mintCalls).toBe(2);
+      const body = JSON.parse(stateRes.body) as { ok: boolean; cookieSeen: string };
+      expect(body.ok).toBe(true);
+      expect(body.cookieSeen).toBe('dsh-auth-test=cookie-2');
+    } finally {
+      await retryGw.stop();
+      await new Promise<void>((r) => retryUpstream.close(() => r()));
+      rmSync(retryDir, { recursive: true, force: true });
+    }
+
+    // 3. SPA HTML always bypasses 304 stale cache & includes __DSH_RM_REALM_BRIDGE__,
+    // while plugin HTML bundles (/dsh-design-studio/api/bundle) remain untouched
+    const spaRes = await httpsRequest(gwPort, '/', {
+      headers: {
+        cookie: cookieHeader,
+        accept: 'text/html',
+        'if-none-match': '"dsh-v1"',
+      },
+    });
+    expect(spaRes.status).toBe(200);
+    expect(spaRes.headers['cache-control']).toBe('no-cache');
+    expect(spaRes.body).toContain('__DSH_RM_REALM_BRIDGE__');
+
+    const bundleHtmlRes = await httpsRequest(gwPort, '/dsh-design-studio/api/bundle?raw=doc', {
+      headers: {
+        cookie: cookieHeader,
+        accept: 'text/html',
+      },
+    });
+    expect(bundleHtmlRes.status).toBe(200);
+    expect(bundleHtmlRes.body).toContain('Preview Canvas');
+    expect(bundleHtmlRes.body).not.toContain('__DSH_RM_REALM_BRIDGE__');
+    expect(bundleHtmlRes.body).not.toContain('/__dsh_remote/mirror.js');
+
+    // 3b. Read-only ds-harness-remote route probes are allowed so co-installed ds-harness-remote
+    // does not break third-party plugins, while mutating ds-harness-remote endpoints stay 403
+    const probeRes = await httpsRequest(gwPort, '/ds-harness-remote/plugin.route.resolve', {
+      method: 'POST',
+      headers: { cookie: cookieHeader, 'content-type': 'application/json' },
+      body: JSON.stringify({ key: 'GET /dsh-todo/api/state' }),
+    });
+    expect(probeRes.status).toBe(200);
+
+    const statusProbeRes = await httpsRequest(gwPort, '/ds-harness-remote/status', {
+      method: 'POST',
+      headers: { cookie: cookieHeader, 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(statusProbeRes.status).toBe(200);
+
+    const blockedRemoteControl = await httpsRequest(gwPort, '/ds-harness-remote/pair', {
+      method: 'POST',
+      headers: { cookie: cookieHeader, 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(blockedRemoteControl.status).toBe(403);
+
+    // 4. Execute injected inline realm bridge in VM and verify plugin <iframe data-realm="..."> fetch bridging
+    const scriptMatch = spaRes.body.match(/<script>(window\.__DSH_REMOTE_MIRROR__=[\s\S]*?)<\/script>/);
+    expect(scriptMatch).not.toBeNull();
+
+    const fetchCalls: Array<{ url: string; init: Record<string, unknown> }> = [];
+    class TopHeaders {
+      map = new Map<string, string>();
+      append(k: string, v: string) {
+        this.map.set(k.toLowerCase(), v);
+      }
+    }
+    class TopAbortSignal {
+      aborted = false;
+      reason: unknown = undefined;
+    }
+    class TopAbortController {
+      signal = new TopAbortSignal();
+      abort(r?: unknown) {
+        this.signal.aborted = true;
+        this.signal.reason = r;
+      }
+    }
+    function ElementProto() {}
+    ElementProto.prototype.append = function (..._nodes: unknown[]) {};
+    function NodeProto() {}
+    NodeProto.prototype.appendChild = function (n: unknown) {
+      return n;
+    };
+    NodeProto.prototype.insertBefore = function (n: unknown) {
+      return n;
+    };
+
+    const sandboxEnv: Record<string, unknown> = {
+      URL,
+      URLSearchParams,
+      WeakSet,
+      Headers: TopHeaders,
+      AbortSignal: TopAbortSignal,
+      AbortController: TopAbortController,
+      Element: ElementProto,
+      Node: NodeProto,
+      location: { href: 'https://198.51.100.10:8787/', origin: 'https://198.51.100.10:8787' },
+      document: { baseURI: 'https://198.51.100.10:8787/', documentElement: null },
+      fetch: async (url: string, init: Record<string, unknown>) => {
+        fetchCalls.push({ url, init });
+        return { status: 200, ok: true };
+      },
+    };
+    sandboxEnv.window = sandboxEnv;
+    vm.runInNewContext(scriptMatch![1], sandboxEnv);
+
+    // Simulate @deepseek-ai/dsh-client-script-realm-iframe appending a plugin realm iframe
+    const childWin: Record<string, unknown> = {
+      fetch: async () => ({ status: 401 }),
+    };
+    const initialChildKeys = Object.keys(childWin).sort();
+    let docOpened = false;
+    const childHead = {
+      childNodes: [] as unknown[],
+      firstChild: null,
+      querySelector: () => null,
+      insertBefore: (el: unknown) => {
+        childHead.childNodes.push(el);
+      },
+    };
+    const childDoc = {
+      URL: 'about:blank',
+      head: childHead,
+      body: { childNodes: [] },
+      open: () => {
+        docOpened = true;
+      },
+      write: () => {},
+      close: () => {
+        childDoc.URL = 'https://198.51.100.10:8787/';
+      },
+      createElement: () => ({ href: '' }),
+    };
+    const fakeRealmIframe = {
+      nodeType: 1,
+      tagName: 'IFRAME',
+      contentWindow: childWin,
+      contentDocument: childDoc,
+      hasAttribute: (attr: string) => attr === 'data-realm',
+      getAttribute: (attr: string) => (attr === 'data-realm' ? '@wysl/dsh-sticky-wall' : null),
+    };
+
+    const bodyEl = Object.create((sandboxEnv.Element as { prototype: object }).prototype) as {
+      append: (n: unknown) => void;
+    };
+    bodyEl.append(fakeRealmIframe);
+
+    expect(docOpened).toBe(true);
+    // Must NOT add extra global keys that could collide with IFrameScriptRealm.expose()
+    expect(Object.keys(childWin).sort()).toEqual(initialChildKeys);
+
+    // Simulate foreign-realm AbortSignal + same-origin fetch('/dsh-todo/api/state', { credentials: 'same-origin' })
+    let abortListener: (() => void) | null = null;
+    const foreignSignal = {
+      aborted: false,
+      reason: 'cancelled',
+      addEventListener: (_ev: string, fn: () => void) => {
+        abortListener = fn;
+      },
+    };
+    await (childWin.fetch as (u: string, i: unknown) => Promise<unknown>)('/dsh-todo/api/state', {
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal: foreignSignal,
+    });
+
+    expect(fetchCalls.length).toBe(1);
+    expect(fetchCalls[0].url).toBe('https://198.51.100.10:8787/dsh-todo/api/state');
+    expect(fetchCalls[0].init.credentials).toBe('include');
+    expect(fetchCalls[0].init.signal).toBeInstanceOf(TopAbortSignal);
+    abortListener!();
+    expect((fetchCalls[0].init.signal as TopAbortSignal).aborted).toBe(true);
   });
 });

@@ -1,0 +1,31 @@
+# Changelog
+
+## 0.4.4
+
+### ✨ 新增功能
+- **npm OIDC 自动发布流水线**：新增 `.github/workflows/publish.yml`，通过 GitHub OIDC Trusted Publishing（无需长期 `NPM_TOKEN`）自动执行类型检查、构建、单测并以 `npm stage publish --access public` 暂存发布至 npmjs，同时在 `build-ios.yml` 中自动提取 `CHANGELOG.md` 生成结构化中文 Release Notes。
+- **DSH 第三方插件运行域（`IFrameScriptRealm`）全量桥接**：在主页面入口同步注入 `__DSH_RM_REALM_BRIDGE__`，为 DSH 的隐藏插件域 `<iframe data-realm="...">` 初始化与顶层一致的 `https:` 基准地址，并将 `fetch` / `EventSource` / `XMLHttpRequest` / `WebSocket`（含跨 Realm `AbortSignal` 与 `Headers`）透明桥接到已鉴权顶层上下文，完整兼容便签墙、设计台、影音架、插件市场等全部第三方插件。
+- **上游回环长连接与并发换票去重**：`DshUpstreamResolver` 新增 `inflight` 并发去重锁与 `generation` 代际保护；`RemoteMirrorGateway` 启用本地回环 `keepAlive` 长连接池并对幂等 `GET`/`HEAD` 遇上游 `401` 自动重签 Cookie 透明重试一次，同时为 SSE 响应即时 `flushHeaders()`。
+
+### 🐛 问题修复
+- **修复与 `ds-harness-remote` 共存时第三方插件报 403 / 无法连接**：精准放行 `ds-harness-remote` 的 3 个只读路由探测接口（`/ds-harness-remote/plugin.route.resolve`、`/ds-harness-remote/status`、`/ds-harness-remote/status.events`），彻底解决手机端访问「便签墙」提示「登录状态已失效」与「设计台」提示「连不上预览」的问题。
+- **修复 SPA 主页 304 缓存与插件 HTML 误注入**：主入口 HTML 剥离 `If-None-Match` / `If-Modified-Since` 并返回 `Cache-Control: no-cache` 避免 iOS `WKWebView` 命中旧缓存；排除 `/dsh-design-studio/api/*` 等插件 HTML 接口，避免向设计台预览画布误注入运行时脚本。
+
+### 🔒 安全加固
+- **跨站子资源读防护（纵深防御）**：网关入口拦截 `Sec-Fetch-Site: cross-site` 且非 `navigate` 模式的子资源读请求（`403`），仅在通过网关同源与会话校验后才向本地回环剥离 `Sec-Fetch-*` 头。
+- **严格隔离未受信任沙盒 iframe**：`isRealmIframe` 显式排除所有 `sandbox` 与 `srcdoc` iframe，确保设计台预览沙盒等不受信任内容绝不会获得顶层鉴权桥接；同时在 `dsh-upstream.ts` 补齐 `inflight` 异常 `.catch()/.finally()` 清理，防止换票异常导致状态卡死。
+- **保持敏感管理接口严格封锁**：`/plugins/dsh-remote-mirror/api/*`、`/__remote/*` 以及 `ds-harness-remote` 的所有写操作/配对/配置接口继续严格返回 `403`。
+
+## 0.4.3
+
+### ✨ 优化与改进
+- **iOS 键盘弹出 120Hz 顺滑同步动画**：新增纯 UIKit `KeyboardAvoidingWebContainer`，直接跟随系统原生键盘曲线（`UIKeyboardAnimationCurveUserInfoKey`）同步调整底边约束；`WorkspaceView` 忽略 `.keyboard` 安全区，消除键盘弹出时的视口重写与缩放抖动风暴。
+
+## 0.4.2
+
+### 🐛 问题修复
+- **消除右侧双滚动条**：iOS 控制钮默认改为隐藏（右边缘左滑呼出面板），贴边样式改为带箭头的磨砂拉耳；移动端隐藏 DSH 桌面端常驻 `::-webkit-scrollbar` 与滚动条占位槽。
+- **修复长会话轻微上滑连环暴跳**：在 iOS 端屏蔽失效的原生 `overflow-anchor` 判定，并新增顶部插页锚点守卫与 UIKit 惯性刹停，彻底解决切换长会话后轻微上滑瞬间跳回早期记录的问题。
+
+### 🔒 安全加固
+- 修复登录页反射型 XSS 与 `//evil.com` 开放重定向，补充严格 CSP；新增 TOTP 单次防重放、改密自动吊销旧会话与 WS、内部双斜杠 `//` 绕过拦截、HTML 注入 5MB 上限及连接超时/死链清理。

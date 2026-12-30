@@ -1,0 +1,95 @@
+# Publish to npm with Trusted Publishing (OIDC).
+#
+# No npm token is used: the job exchanges GitHub's OIDC identity token for a
+# short-lived publish credential. The matching trusted publisher must be
+# configured on npmjs.com with:
+#   package            @wysl/dsh-remote-mirror
+#   repository         wysl/dsh-remote-mirror
+#   workflow filename  publish.yml
+#
+# First publish is done manually by the maintainer. After the trusted publisher
+# is configured on npmjs.com, trigger this workflow by pushing a matching v* tag,
+# publishing a GitHub Release, or running manually from the Actions tab.
+
+name: Publish to npm
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+concurrency:
+  group: npm-publish
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Publish to npm via OIDC
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 11
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          cache: pnpm
+
+      # Trusted publishing / staged publishing requires latest npm CLI
+      - name: Upgrade npm
+        run: npm install -g npm@latest
+
+      - name: Show versions
+        run: |
+          node --version
+          npm --version
+          pnpm --version
+
+      - name: Verify package name and version
+        run: |
+          NAME=$(node -p "require('./package.json').name")
+          VERSION=$(node -p "require('./package.json').version")
+          test "$NAME" = "@wysl/dsh-remote-mirror"
+          echo "publishing $NAME@$VERSION"
+
+      - name: Verify the release tag matches package.json
+        if: github.event_name == 'release' || github.event_name == 'push'
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          test "v$VERSION" = "$GITHUB_REF_NAME"
+
+      - name: Install, Typecheck, Build & Test
+        run: |
+          pnpm install --no-frozen-lockfile
+          pnpm typecheck
+          pnpm build
+          pnpm test
+
+      - name: Check whether version already published
+        id: published
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if npm view "@wysl/dsh-remote-mirror@$VERSION" version >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "version $VERSION already on npm; skipping publish"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Trusted Publisher uses "npm stage publish" (OIDC provenance + 2FA approval on npmjs.com)
+      - name: Stage publish (OIDC)
+        if: steps.published.outputs.exists != 'true'
+        run: npm stage publish --access public
