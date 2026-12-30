@@ -7,6 +7,7 @@ import {
   hashPassword,
   randomPin,
   randomToken,
+  safeEqualStr,
   sha256Hex,
   signValue,
   verifyPassword,
@@ -17,6 +18,8 @@ import type { DeviceSession, PairingTicket, PersistedAuthState } from '../types.
 
 export const DEFAULT_DATA_DIR = join(homedir(), '.dsh', 'dsh-remote-mirror');
 const MAX_FAILED_ATTEMPTS = 6;
+const MAX_PIN_ATTEMPTS_PER_TICKET = 5;
+const MAX_RATE_LIMIT_ENTRIES = 5000;
 const LOCKOUT_WINDOW_MS = 10 * 60 * 1000;
 const PAIRING_TTL_MS = 5 * 60 * 1000;
 
@@ -26,10 +29,14 @@ interface RateEntry {
   lockedUntil: number;
 }
 
+interface InternalPairingTicket extends PairingTicket {
+  failedAttempts: number;
+}
+
 export class AuthStore {
   private readonly filePath: string;
   private state: PersistedAuthState;
-  private readonly pairingTickets = new Map<string, PairingTicket>();
+  private readonly pairingTickets = new Map<string, InternalPairingTicket>();
   private readonly rateLimits = new Map<string, RateEntry>();
 
   constructor(dataDir = DEFAULT_DATA_DIR) {
@@ -130,6 +137,18 @@ export class AuthStore {
 
   recordFailure(clientKey: string): void {
     const now = Date.now();
+    // Cap map size to prevent memory exhaustion under spoofed/distributed attacks
+    if (this.rateLimits.size >= MAX_RATE_LIMIT_ENTRIES && !this.rateLimits.has(clientKey)) {
+      for (const [k, v] of this.rateLimits.entries()) {
+        if (v.lockedUntil <= now && now - v.firstFailedAt > LOCKOUT_WINDOW_MS) {
+          this.rateLimits.delete(k);
+        }
+      }
+      if (this.rateLimits.size >= MAX_RATE_LIMIT_ENTRIES) {
+        const oldestKey = this.rateLimits.keys().next().value;
+        if (oldestKey !== undefined) this.rateLimits.delete(oldestKey);
+      }
+    }
     const existing = this.rateLimits.get(clientKey);
     if (!existing || now - existing.firstFailedAt > LOCKOUT_WINDOW_MS) {
       this.rateLimits.set(clientKey, { failures: 1, firstFailedAt: now, lockedUntil: 0 });
@@ -167,7 +186,7 @@ export class AuthStore {
     const pin = randomPin(6);
     const token = randomToken(24);
     const now = Date.now();
-    const ticket: PairingTicket = {
+    const ticket: InternalPairingTicket = {
       id,
       pin,
       tokenHash: sha256Hex(token),
@@ -175,6 +194,7 @@ export class AuthStore {
       createdAt: now,
       expiresAt: now + PAIRING_TTL_MS,
       used: false,
+      failedAttempts: 0,
     };
     this.pairingTickets.set(id, ticket);
     return { id, pin, token, expiresAt: ticket.expiresAt };
@@ -190,12 +210,12 @@ export class AuthStore {
   }): { cookieValue: string; session: DeviceSession } | null {
     this.prunePairingTickets();
     const now = Date.now();
-    let matched: PairingTicket | undefined;
+    let matched: InternalPairingTicket | undefined;
 
     if (params.token) {
       const hash = sha256Hex(params.token);
       for (const ticket of this.pairingTickets.values()) {
-        if (!ticket.used && ticket.expiresAt > now && ticket.tokenHash === hash) {
+        if (!ticket.used && ticket.expiresAt > now && safeEqualStr(ticket.tokenHash, hash)) {
           matched = ticket;
           break;
         }
@@ -203,9 +223,18 @@ export class AuthStore {
     } else if (params.pin) {
       const normalizedPin = params.pin.replace(/\s+/g, '');
       for (const ticket of this.pairingTickets.values()) {
-        if (!ticket.used && ticket.expiresAt > now && ticket.pin === normalizedPin) {
+        if (!ticket.used && ticket.expiresAt > now && safeEqualStr(ticket.pin, normalizedPin)) {
           matched = ticket;
           break;
+        }
+      }
+      // Global anti-brute-force: burn active PIN tickets after 5 failed guesses regardless of source IP
+      if (!matched) {
+        for (const [id, ticket] of this.pairingTickets.entries()) {
+          ticket.failedAttempts += 1;
+          if (ticket.failedAttempts >= MAX_PIN_ATTEMPTS_PER_TICKET) {
+            this.pairingTickets.delete(id);
+          }
         }
       }
     }

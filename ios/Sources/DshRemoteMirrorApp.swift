@@ -8,8 +8,10 @@ struct ActiveSession: Identifiable {
 
 @main
 struct DshRemoteMirrorApp: App {
+    @AppStorage("dsh_rm_auto_connect_last") private var autoConnectLast: Bool = false
     @StateObject private var store = ServerStore()
     @State private var activeSession: ActiveSession?
+    @State private var didCheckAutoConnect = false
 
     var body: some Scene {
         WindowGroup {
@@ -37,6 +39,16 @@ struct DshRemoteMirrorApp: App {
                         }
                     }
                     .transition(.opacity)
+                }
+            }
+            .onAppear {
+                guard !didCheckAutoConnect else { return }
+                didCheckAutoConnect = true
+                if autoConnectLast,
+                   let recent = store.profiles.sorted(by: { ($0.lastConnectedAt ?? .distantPast) > ($1.lastConnectedAt ?? .distantPast) }).first,
+                   let url = recent.baseURL {
+                    store.markConnected(recent)
+                    activeSession = ActiveSession(profile: recent, entryUrl: url)
                 }
             }
         }

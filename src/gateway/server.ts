@@ -46,25 +46,72 @@ function stripSessionCookie(cookieHeader: string | undefined): string {
     .join('; ');
 }
 
+const MAX_WS_PAYLOAD_BYTES = 16 * 1024 * 1024;
+const MAX_WS_PER_SESSION = 16;
+
+const BLOCKED_PROXY_PREFIXES = [
+  '/plugins/dsh-remote-mirror/api',
+  '/__remote',
+  '/ds-harness-remote',
+];
+
+function isPrivateOrLoopbackIp(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const ip = raw.replace(/^::ffff:/i, '').trim().toLowerCase();
+  if (ip === '127.0.0.1' || ip === '::1' || ip === 'localhost') return true;
+  if (ip.startsWith('10.') || ip.startsWith('192.168.') || ip.startsWith('169.254.') || ip.startsWith('fc') || ip.startsWith('fd') || ip.startsWith('fe80:')) {
+    return true;
+  }
+  if (ip.startsWith('172.')) {
+    const second = Number(ip.split('.')[1]);
+    if (Number.isFinite(second) && second >= 16 && second <= 31) return true;
+  }
+  return false;
+}
+
 function getClientIp(req: IncomingMessage, trustProxy: boolean): string {
-  if (trustProxy) {
+  const remote = req.socket.remoteAddress || 'unknown';
+  // Only honor X-Forwarded-For when trustProxy is enabled AND the immediate peer is a local/private reverse proxy
+  if (trustProxy && isPrivateOrLoopbackIp(remote)) {
     const xff = req.headers['x-forwarded-for'];
     if (typeof xff === 'string' && xff.trim()) {
       return xff.split(',')[0].trim();
     }
   }
-  return req.socket.remoteAddress || 'unknown';
+  return remote;
 }
 
 function isSecureRequest(req: IncomingMessage, protocol: 'https' | 'http', trustProxy: boolean): boolean {
   if (protocol === 'https') return true;
-  if (trustProxy) {
+  if (trustProxy && isPrivateOrLoopbackIp(req.socket.remoteAddress)) {
     const proto = req.headers['x-forwarded-proto'];
     if (typeof proto === 'string' && proto.split(',')[0].trim().toLowerCase() === 'https') {
       return true;
     }
   }
   return false;
+}
+
+function isSafeProxyPath(rawPathname: string, searchParams: URLSearchParams): boolean {
+  if (searchParams.has('token')) return false;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawPathname);
+  } catch {
+    return false;
+  }
+  if (!decoded.startsWith('/') || decoded.startsWith('//') || /[\\\u0000-\u001f\u007f]/.test(decoded)) {
+    return false;
+  }
+  const segments = decoded.split('/');
+  if (segments.some((s) => s === '.' || s === '..')) return false;
+  const lower = decoded.toLowerCase();
+  for (const blocked of BLOCKED_PROXY_PREFIXES) {
+    if (lower === blocked || lower.startsWith(`${blocked}/`)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function stripPort(hostHeader: string): string {
@@ -153,6 +200,7 @@ export class RemoteMirrorGateway {
   private actualPort: number;
   private readonly assetDir: string;
   private readonly iconPath: string;
+  private readonly socketsBySession = new Map<string, Set<WebSocket>>();
 
   constructor(
     private config: GatewayConfig,
@@ -234,7 +282,7 @@ export class RemoteMirrorGateway {
       throw err;
     }
 
-    this.wss = new WebSocketServer({ noServer: true });
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: MAX_WS_PAYLOAD_BYTES });
     const handler = (req: IncomingMessage, res: ServerResponse) => {
       void this.handleHttpRequest(req, res).catch((err) => {
         this.logger?.error?.('[dsh-remote-mirror] HTTP handler error:', err);
@@ -383,10 +431,73 @@ export class RemoteMirrorGateway {
     res.setHeader('set-cookie', parts.join('; '));
   }
 
+  disconnectSession(sessionId: string): number {
+    const set = this.socketsBySession.get(sessionId);
+    if (!set) return 0;
+    let count = 0;
+    for (const ws of set) {
+      count += 1;
+      try {
+        ws.close(4001, 'Session revoked');
+      } catch {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    this.socketsBySession.delete(sessionId);
+    return count;
+  }
+
+  disconnectAllSessions(): number {
+    let count = 0;
+    for (const sessionId of [...this.socketsBySession.keys()]) {
+      count += this.disconnectSession(sessionId);
+    }
+    return count;
+  }
+
+  private applySecurityHeaders(req: IncomingMessage, res: ServerResponse): void {
+    res.setHeader('x-content-type-options', 'nosniff');
+    res.setHeader('referrer-policy', 'no-referrer');
+    res.setHeader('x-frame-options', 'SAMEORIGIN');
+    if (isSecureRequest(req, this.getProtocol(), this.config.trustProxy)) {
+      res.setHeader('strict-transport-security', 'max-age=15552000');
+    }
+  }
+
+  private isSameOriginMutation(req: IncomingMessage): boolean {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return true;
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '').toLowerCase();
+    if (secFetchSite === 'cross-site') return false;
+    const originHeader = req.headers.origin;
+    if (originHeader) {
+      const reqHost = req.headers.host;
+      if (!reqHost) return false;
+      try {
+        const originUrl = new URL(originHeader);
+        return stripPort(originUrl.host) === stripPort(reqHost);
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
   private async handleHttpRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    this.applySecurityHeaders(req, res);
+
     const hostHeader = req.headers.host;
     if (!this.isHostAllowed(hostHeader)) {
       sendJson(res, 403, { ok: false, error: 'Host not allowed' });
+      return;
+    }
+
+    if (!this.isSameOriginMutation(req)) {
+      sendJson(res, 403, { ok: false, error: 'Cross-site request blocked' });
       return;
     }
 
@@ -444,6 +555,14 @@ self.addEventListener('fetch', () => {});
         sendJson(res, 404, { ok: false, error: 'Local self-signed certificate is not active.' });
         return;
       }
+      // Prevent leaking LAN IP / domain SAN topology to unauthenticated public internet scanners
+      const cookiesForCert = parseCookies(req.headers.cookie);
+      const hasValidSession = Boolean(this.authStore.validateSessionCookie(cookiesForCert[SESSION_COOKIE_NAME]));
+      const clientIp = getClientIp(req, this.config.trustProxy);
+      if (!hasValidSession && !isPrivateOrLoopbackIp(clientIp)) {
+        sendJson(res, 403, { ok: false, error: 'Local certificate profile is only available on LAN or after authentication.' });
+        return;
+      }
       const profile = buildIosMobileConfig(this.tlsCreds.installableCertPem);
       res.statusCode = 200;
       res.setHeader('content-type', 'application/x-apple-aspen-config');
@@ -464,17 +583,18 @@ self.addEventListener('fetch', () => {});
     }
 
     if (pathname === '/__auth/logout') {
+      if (req.method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: 'Method not allowed; use POST to logout.' });
+        return;
+      }
       const cookies = parseCookies(req.headers.cookie);
       const sess = this.authStore.validateSessionCookie(cookies[SESSION_COOKIE_NAME]);
-      if (sess) this.authStore.revokeSession(sess.id);
-      this.clearSessionCookie(res, req);
-      if (req.method === 'POST') {
-        sendJson(res, 200, { ok: true });
-      } else {
-        res.statusCode = 303;
-        res.setHeader('location', '/__auth/login');
-        res.end();
+      if (sess) {
+        this.authStore.revokeSession(sess.id);
+        this.disconnectSession(sess.id);
       }
+      this.clearSessionCookie(res, req);
+      sendJson(res, 200, { ok: true });
       return;
     }
 
@@ -681,6 +801,11 @@ self.addEventListener('fetch', () => {});
   }
 
   private async proxyHttpToUpstream(req: IncomingMessage, res: ServerResponse, urlObj: URL): Promise<void> {
+    if (!isSafeProxyPath(urlObj.pathname, urlObj.searchParams)) {
+      sendJson(res, 403, { ok: false, error: 'Path blocked by remote gateway policy' });
+      return;
+    }
+
     const target = await this.upstream.resolve();
     if (!target) {
       sendHtml(
@@ -814,8 +939,9 @@ self.addEventListener('fetch', () => {});
       );
 
       upstreamReq.on('error', (err) => {
+        this.logger?.warn?.('[dsh-remote-mirror] Upstream HTTP proxy error:', err.message);
         if (!res.writableEnded) {
-          sendJson(res, 502, { ok: false, error: `Upstream unreachable: ${err.message}` });
+          sendJson(res, 502, { ok: false, error: 'Upstream unavailable' });
         }
         resolveProxy();
       });
@@ -840,10 +966,24 @@ self.addEventListener('fetch', () => {});
       return;
     }
 
+    const wsUrlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    if (!isSafeProxyPath(wsUrlObj.pathname, wsUrlObj.searchParams)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
     const cookies = parseCookies(req.headers.cookie);
     const session = this.authStore.validateSessionCookie(cookies[SESSION_COOKIE_NAME]);
     if (!session) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    const existingSockets = this.socketsBySession.get(session.id);
+    if (existingSockets && existingSockets.size >= MAX_WS_PER_SESSION) {
+      socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n');
       socket.destroy();
       return;
     }
@@ -875,9 +1015,16 @@ self.addEventListener('fetch', () => {});
       : undefined;
 
     this.wss.handleUpgrade(req, socket, head, (clientWs) => {
+      let bucket = this.socketsBySession.get(session.id);
+      if (!bucket) {
+        bucket = new Set<WebSocket>();
+        this.socketsBySession.set(session.id, bucket);
+      }
+      bucket.add(clientWs);
+
       const upstreamWs = protocols?.length
-        ? new WebSocket(upstreamWsUrl, protocols, { headers: upstreamHeaders })
-        : new WebSocket(upstreamWsUrl, { headers: upstreamHeaders });
+        ? new WebSocket(upstreamWsUrl, protocols, { headers: upstreamHeaders, maxPayload: MAX_WS_PAYLOAD_BYTES })
+        : new WebSocket(upstreamWsUrl, { headers: upstreamHeaders, maxPayload: MAX_WS_PAYLOAD_BYTES });
 
       const pendingClientFrames: Array<{ data: RawData; isBinary: boolean }> = [];
       let closed = false;
@@ -897,6 +1044,11 @@ self.addEventListener('fetch', () => {});
         if (closed) return;
         closed = true;
         clearInterval(pingTimer);
+        const set = this.socketsBySession.get(session.id);
+        if (set) {
+          set.delete(clientWs);
+          if (set.size === 0) this.socketsBySession.delete(session.id);
+        }
         const safeCode = code >= 1000 && code <= 4999 && code !== 1005 && code !== 1006 ? code : 1000;
         if (clientWs.readyState === WebSocket.OPEN || clientWs.readyState === WebSocket.CONNECTING) {
           try {

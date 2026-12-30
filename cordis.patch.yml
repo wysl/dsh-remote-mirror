@@ -9,7 +9,7 @@
         port: 8787
         tlsMode: self-signed
         allowHttpOnLan: false
-        trustProxy: true
+        trustProxy: false
         desktopViewportWidth: 1366
         requireTotp: false
         allowedHosts: []

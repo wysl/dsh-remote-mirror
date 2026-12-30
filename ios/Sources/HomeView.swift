@@ -4,6 +4,10 @@ struct HomeView: View {
     @ObservedObject var store: ServerStore
     let onConnect: (ServerProfile, URL) -> Void
 
+    @AppStorage("dsh_rm_auto_connect_last") private var autoConnectLast: Bool = false
+    @AppStorage("dsh_rm_auto_collapse_input") private var autoCollapseOnInput: Bool = true
+    @AppStorage("dsh_rm_handle_style") private var handleStyle: String = "edge"
+
     @State private var showScanner = false
     @State private var editingProfile: ServerProfile?
     @State private var showAddSheet = false
@@ -40,9 +44,10 @@ struct HomeView: View {
         }
         .sheet(isPresented: $showScanner) {
             QRScannerSheet { result in
+                let friendlyName = result.isLocalHost ? "我的 PC（局域网）" : result.suggestedName
                 let saved = store.upsertFromQR(
                     baseUrl: result.baseUrl,
-                    suggestedName: result.suggestedName,
+                    suggestedName: friendlyName,
                     isLocal: result.isLocalHost
                 )
                 onConnect(saved, result.rawUrl)
@@ -93,33 +98,6 @@ struct HomeView: View {
 
     private var hostListView: some View {
         List {
-            Section {
-                Button {
-                    showScanner = true
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: "qrcode.viewfinder")
-                            .font(.title3)
-                            .foregroundStyle(.tint)
-                            .frame(width: 28)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("扫码一键配对")
-                                .font(.body.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            Text("扫描 PC 端 5 分钟配对二维码直达桌面")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.footnote.weight(.semibold))
-                            .foregroundStyle(.tertiary)
-                    }
-                    .padding(.vertical, 4)
-                }
-                .buttonStyle(.plain)
-            }
-
             Section {
                 ForEach(store.profiles) { profile in
                     hostRow(profile)
@@ -173,7 +151,22 @@ struct HomeView: View {
             } header: {
                 Text("我的 PC 主机")
             } footer: {
-                Text("下拉刷新可实时检测各主机端口连通性与延迟，左滑可编辑或删除。")
+                Text("下拉测速 · 左滑管理")
+            }
+
+            Section {
+                Toggle("启动时自动连接上次主机", isOn: $autoConnectLast)
+                Toggle("打字时自动收起侧栏", isOn: $autoCollapseOnInput)
+
+                Picker("悬浮控制钮", selection: $handleStyle) {
+                    Text("贴边条").tag("edge")
+                    Text("隐藏").tag("hidden")
+                    Text("圆点").tag("dot")
+                }
+            } header: {
+                Text("默认体验")
+            } footer: {
+                Text("进入桌面后，左边缘右滑开关侧栏，右边缘左滑随时呼出控制面板。")
             }
         }
         .listStyle(.insetGrouped)
@@ -184,102 +177,134 @@ struct HomeView: View {
 
     private func hostRow(_ profile: ServerProfile) -> some View {
         let status = store.reachability[profile.id] ?? .unknown
+        let rawHost = profile.baseURL?.host ?? ""
+        let nameMatchesHost = !rawHost.isEmpty && profile.name.caseInsensitiveCompare(rawHost) == .orderedSame
+
         return Button {
             guard let url = profile.baseURL else { return }
             store.markConnected(profile)
             onConnect(profile, url)
         } label: {
             HStack(spacing: 12) {
-                statusIndicator(status)
+                deviceBadge(status)
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(profile.name)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(nameMatchesHost ? profile.displayHost : profile.name)
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
 
-                    Text(profile.displayHost)
-                        .font(.footnote.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    if !nameMatchesHost {
+                        Text(profile.displayHost)
+                            .font(.footnote.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
 
-                    HStack(spacing: 8) {
-                        Label(
-                            profile.allowSelfSigned ? "自签 HTTPS" : (profile.isHttps ? "HTTPS" : "HTTP"),
-                            systemImage: profile.isHttps ? "lock.fill" : "exclamationmark.triangle.fill"
-                        )
+                    HStack(spacing: 4) {
+                        Image(systemName: profile.isHttps ? "lock.fill" : "exclamationmark.triangle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                        Text(profile.allowSelfSigned ? "自签 HTTPS" : (profile.isHttps ? "HTTPS" : "HTTP"))
                         Text("·")
                         Text(layoutModeTitle(profile.layoutMode, width: profile.desktopWidth))
+                        if let last = profile.lastConnectedAt {
+                            Text("·")
+                            Text(Self.relativeTime(from: last))
+                        }
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 }
 
                 Spacer(minLength: 8)
 
-                VStack(alignment: .trailing, spacing: 4) {
-                    statusText(status)
+                HStack(spacing: 8) {
+                    statusPill(status)
                     Image(systemName: "chevron.right")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.tertiary)
                 }
             }
-            .padding(.vertical, 4)
+            .padding(.vertical, 5)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
+    private func deviceBadge(_ status: HostReachability) -> some View {
+        ZStack(alignment: .bottomTrailing) {
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Color.accentColor.opacity(0.12))
+                .frame(width: 42, height: 42)
+                .overlay(
+                    Image(systemName: "desktopcomputer")
+                        .font(.system(size: 18, weight: .medium))
+                        .foregroundStyle(.tint)
+                )
+
+            Group {
+                switch status {
+                case .online:
+                    Circle().fill(Color.green)
+                case .checking:
+                    Circle().fill(Color.orange)
+                case .offline:
+                    Circle().fill(Color.red)
+                case .unknown:
+                    Circle().fill(Color.secondary.opacity(0.5))
+                }
+            }
+            .frame(width: 11, height: 11)
+            .overlay(
+                Circle()
+                    .strokeBorder(Color(.secondarySystemGroupedBackground), lineWidth: 2)
+            )
+            .offset(x: 2, y: 2)
+        }
+    }
+
     private func layoutModeTitle(_ mode: String, width: Int) -> String {
         switch mode {
-        case "smart": return "智能并排"
+        case "smart": return "智能抽屉"
         case "wide": return "宽屏"
-        case "native": return "1:1 像素"
-        default: return "\(width)px PC"
+        case "native": return "1:1"
+        default: return "\(width)px"
         }
     }
 
     @ViewBuilder
-    private func statusIndicator(_ status: HostReachability) -> some View {
-        switch status {
-        case .online:
-            Circle()
-                .fill(Color.green)
-                .frame(width: 10, height: 10)
-        case .checking:
-            ProgressView()
-                .controlSize(.small)
-                .frame(width: 14, height: 14)
-        case .offline:
-            Circle()
-                .fill(Color.red)
-                .frame(width: 10, height: 10)
-        case .unknown:
-            Circle()
-                .fill(Color.secondary.opacity(0.45))
-                .frame(width: 10, height: 10)
-        }
-    }
-
-    @ViewBuilder
-    private func statusText(_ status: HostReachability) -> some View {
+    private func statusPill(_ status: HostReachability) -> some View {
         switch status {
         case .online(let ms):
             Text("\(ms) ms")
-                .font(.caption.monospacedDigit().weight(.medium))
+                .font(.caption2.monospacedDigit().weight(.semibold))
                 .foregroundStyle(.green)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.green.opacity(0.14), in: Capsule())
         case .checking:
-            Text("检测中")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            ProgressView()
+                .controlSize(.small)
         case .offline(let reason):
             Text(reason)
-                .font(.caption)
+                .font(.caption2.weight(.medium))
                 .foregroundStyle(.red)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.red.opacity(0.12), in: Capsule())
                 .lineLimit(1)
         case .unknown:
             EmptyView()
         }
+    }
+
+    private static func relativeTime(from date: Date) -> String {
+        let sec = Int(Date().timeIntervalSince(date))
+        if sec < 60 { return "刚刚" }
+        if sec < 3600 { return "\(sec / 60) 分钟前" }
+        if sec < 86400 { return "\(sec / 3600) 小时前" }
+        return "\(sec / 86400) 天前"
     }
 }
 
@@ -330,7 +355,7 @@ struct ServerEditorSheet: View {
 
                 Section("iPhone 布局模式") {
                     Picker("默认布局", selection: $layoutMode) {
-                        Text("智能并排").tag("smart")
+                        Text("智能抽屉").tag("smart")
                         Text("宽屏").tag("wide")
                         Text("完整 PC").tag("desktop")
                     }
@@ -384,7 +409,7 @@ struct ServerEditorSheet: View {
                         let normalized = ServerURLHelper.normalize(urlString)
                         guard let parsed = URL(string: normalized), parsed.host != nil else { return }
                         let finalName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            ? (parsed.host ?? "我的 PC")
+                            ? (ServerURLHelper.isLikelyLocalHost(parsed.host) ? "我的 PC（局域网）" : (parsed.host ?? "我的 PC"))
                             : name.trimmingCharacters(in: .whitespacesAndNewlines)
                         let profile = ServerProfile(
                             id: existing?.id ?? UUID(),

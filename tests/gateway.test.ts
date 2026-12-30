@@ -285,4 +285,88 @@ describe('DSH Remote Mirror single-port HTTPS + WS gateway', () => {
       await new Promise<void>((r) => authServer.close(() => r()));
     }
   });
+
+  it('enforces security hardening: blocks remote management API, CSRF, GET logout, PIN brute-force, and kills WS on revoke', async () => {
+    // Pair fresh session
+    const ticket = authStore.createPairingTicket('SecurityTest');
+    const pairRes = await httpsRequest(gwPort, '/__auth/pair', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ pin: ticket.pin }),
+    });
+    expect(pairRes.status).toBe(200);
+    expect(pairRes.headers['x-content-type-options']).toBe('nosniff');
+    expect(pairRes.headers['referrer-policy']).toBe('no-referrer');
+    expect(pairRes.headers['strict-transport-security']).toContain('max-age=');
+
+    const { sessionId } = JSON.parse(pairRes.body) as { sessionId: string };
+    const rawCookie = Array.isArray(pairRes.headers['set-cookie'])
+      ? pairRes.headers['set-cookie'][0]
+      : pairRes.headers['set-cookie'] || '';
+    const cookiePair = rawCookie.split(';')[0];
+
+    // 1. Remote session MUST NOT reach plugin management API through proxy
+    const mgmtAttempt = await httpsRequest(gwPort, '/plugins/dsh-remote-mirror/api/config', {
+      method: 'POST',
+      headers: { cookie: cookiePair, 'content-type': 'application/json' },
+      body: JSON.stringify({ port: 9999 }),
+    });
+    expect(mgmtAttempt.status).toBe(403);
+
+    // 2. GET /__auth/logout blocked (CSRF defense)
+    const getLogout = await httpsRequest(gwPort, '/__auth/logout', {
+      method: 'GET',
+      headers: { cookie: cookiePair },
+    });
+    expect(getLogout.status).toBe(405);
+
+    // 3. Cross-site POST blocked (CSRF defense)
+    const crossSite = await httpsRequest(gwPort, '/api/ping', {
+      method: 'POST',
+      headers: {
+        cookie: cookiePair,
+        origin: 'https://evil.example.com',
+        'sec-fetch-site': 'cross-site',
+      },
+    });
+    expect(crossSite.status).toBe(403);
+
+    // 4. Active WebSocket is terminated immediately when session is disconnected
+    const closeCode = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`wss://127.0.0.1:${gwPort}/ws`, {
+        rejectUnauthorized: false,
+        headers: {
+          cookie: cookiePair,
+          origin: `https://127.0.0.1:${gwPort}`,
+        },
+      });
+      ws.on('open', () => {
+        authStore.revokeSession(sessionId);
+        gateway.disconnectSession(sessionId);
+      });
+      ws.on('close', (code) => resolve(code));
+      ws.on('error', reject);
+    });
+    expect(closeCode).toBe(4001);
+
+    // 5. PIN ticket burns globally after 5 failed attempts even with spoofed X-Forwarded-For
+    const freshTicket = authStore.createPairingTicket('BruteTest');
+    for (let i = 0; i < 5; i++) {
+      await httpsRequest(gwPort, '/__auth/pair', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-forwarded-for': `203.0.113.${i + 10}`,
+        },
+        body: JSON.stringify({ pin: '000000' }),
+      });
+    }
+    // Even with the real PIN now, ticket must already be burned (or IP rate-limited)
+    const afterBurn = await httpsRequest(gwPort, '/__auth/pair', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-forwarded-for': '203.0.113.99' },
+      body: JSON.stringify({ pin: freshTicket.pin }),
+    });
+    expect([401, 429]).toContain(afterBurn.status);
+  });
 });

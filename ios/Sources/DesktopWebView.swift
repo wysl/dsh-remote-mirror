@@ -244,7 +244,7 @@ struct DesktopWebView: UIViewRepresentable {
           screenWidthPt: \(Int(initW)),
           screenHeightPt: \(Int(initH)),
           deviceTier: '\(escapedTier)',
-          version: '0.3.2'
+          version: '0.4.0'
         };
         """
         let bootScript = WKUserScript(source: bootJs, injectionTime: .atDocumentStart, forMainFrameOnly: true)

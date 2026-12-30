@@ -1,3 +1,5 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import QRCode from 'qrcode';
 import type { GatewayConfig, TlsMode } from './types.js';
@@ -62,7 +64,7 @@ export function normalizeConfig(raw: Record<string, unknown> = {}): GatewayConfi
     allowedHosts: normalizeStringArray(raw.allowedHosts),
     allowedDomains: normalizeStringArray(raw.allowedDomains),
     allowedIps: normalizeStringArray(raw.allowedIps),
-    trustProxy: raw.trustProxy !== false,
+    trustProxy: raw.trustProxy === true,
     allowHttpOnLan: raw.allowHttpOnLan === true,
     desktopViewportWidth:
       Number.isFinite(desktopViewportWidth) && desktopViewportWidth >= 960 && desktopViewportWidth <= 2560
@@ -85,17 +87,67 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(body);
 }
 
-async function readBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readBody(req: IncomingMessage, maxBytes = 64 * 1024): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
+  let total = 0;
   for await (const chunk of req) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) {
+      throw new Error('Request body too large');
+    }
+    chunks.push(buf);
   }
   if (chunks.length === 0) return {};
   return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
 }
 
+function loadPersistedConfig(dataDir: string): Record<string, unknown> {
+  const cfgPath = join(dataDir, 'gateway-config.json');
+  if (!existsSync(cfgPath)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(cfgPath, 'utf8'));
+    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function savePersistedConfig(dataDir: string, cfg: GatewayConfig): void {
+  const cfgPath = join(dataDir, 'gateway-config.json');
+  mkdirSync(dirname(cfgPath), { recursive: true });
+  const tmp = `${cfgPath}.tmp`;
+  writeFileSync(
+    tmp,
+    JSON.stringify(
+      {
+        enabled: cfg.enabled,
+        bindHost: cfg.bindHost,
+        port: cfg.port,
+        tlsMode: cfg.tlsMode,
+        tlsCertPath: cfg.tlsCertPath,
+        tlsKeyPath: cfg.tlsKeyPath,
+        tlsCaPath: cfg.tlsCaPath,
+        publicUrl: cfg.publicUrl,
+        allowedHosts: cfg.allowedHosts,
+        allowedDomains: cfg.allowedDomains,
+        allowedIps: cfg.allowedIps,
+        trustProxy: cfg.trustProxy,
+        desktopViewportWidth: cfg.desktopViewportWidth,
+        sessionTtlDays: cfg.sessionTtlDays,
+      },
+      null,
+      2,
+    ),
+    { mode: 0o600, encoding: 'utf8' },
+  );
+  renameSync(tmp, cfgPath);
+}
+
 export function apply(ctx: CordisContextLike, rawConfig: Record<string, unknown> = {}): void {
-  let config = normalizeConfig(rawConfig);
+  const baseConfig = normalizeConfig(rawConfig);
+  const dataDir = baseConfig.dataDir || DEFAULT_DATA_DIR;
+  let config = normalizeConfig({ ...rawConfig, ...loadPersistedConfig(dataDir) });
   const logger = ctx.logger;
   const authStore = new AuthStore(config.dataDir);
   const upstream = new DshUpstreamResolver(ctx, config.upstreamUrl);
@@ -223,19 +275,33 @@ export function apply(ctx: CordisContextLike, rawConfig: Record<string, unknown>
               const body = await readBody(req);
               const id = typeof body.id === 'string' ? body.id : '';
               const removed = authStore.revokeSession(id);
+              gateway.disconnectSession(id);
               sendJson(res, 200, { ok: true, removed, sessions: authStore.listSessions() });
               return;
             }
 
             if (req.method === 'POST' && subPath === '/sessions/revoke-all') {
               const count = authStore.revokeAllSessions();
+              gateway.disconnectAllSessions();
               sendJson(res, 200, { ok: true, count, sessions: [] });
               return;
             }
 
             if (req.method === 'POST' && subPath === '/config') {
               const body = await readBody(req);
-              config = normalizeConfig({ ...config, ...body });
+              const nextConfig = normalizeConfig({ ...config, ...body });
+              if (nextConfig.tlsMode === 'custom') {
+                if (!nextConfig.tlsCertPath || !existsSync(nextConfig.tlsCertPath)) {
+                  sendJson(res, 400, { ok: false, error: '自定义证书文件不存在，请检查 tlsCertPath。' });
+                  return;
+                }
+                if (!nextConfig.tlsKeyPath || !existsSync(nextConfig.tlsKeyPath)) {
+                  sendJson(res, 400, { ok: false, error: '自定义私钥文件不存在，请检查 tlsKeyPath。' });
+                  return;
+                }
+              }
+              config = nextConfig;
+              savePersistedConfig(config.dataDir || DEFAULT_DATA_DIR, config);
               gateway.updateConfig(config);
               await gateway.stop();
               if (config.enabled) {
