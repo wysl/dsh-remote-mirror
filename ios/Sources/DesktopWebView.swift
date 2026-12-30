@@ -1,6 +1,37 @@
+import ObjectiveC
 import SwiftUI
 import UIKit
 import WebKit
+
+/// WKWebView subclass that cleanly removes the redundant `^ v Done` gray WebKit form accessory bar
+/// above the iOS keyboard, reclaiming 44pt of vertical chat space on iPhone 14/15/16.
+private final class CleanDesktopWKWebView: WKWebView {
+    private static var patchedContentClasses = Set<String>()
+
+    func stripInputAccessoryBar() {
+        guard let contentView = scrollView.subviews.first(where: {
+            String(describing: type(of: $0)).hasPrefix("WKContent")
+        }) else { return }
+
+        let originalClass: AnyClass = type(of: contentView)
+        let originalName = String(cString: class_getName(originalClass))
+        let subclassName = originalName + "_DshNoAccessory"
+
+        if let existing = objc_getClass(subclassName) as? AnyClass {
+            object_setClass(contentView, existing)
+            return
+        }
+
+        if let subclass = objc_allocateClassPair(originalClass, subclassName, 0) {
+            let nilAccessoryBlock: @convention(block) (AnyObject) -> AnyObject? = { _ in nil }
+            let imp = imp_implementationWithBlock(nilAccessoryBlock)
+            class_addMethod(subclass, #selector(getter: UIResponder.inputAccessoryView), imp, "@@:")
+            objc_registerClassPair(subclass)
+            Self.patchedContentClasses.insert(subclassName)
+            object_setClass(contentView, subclass)
+        }
+    }
+}
 
 @MainActor
 final class WebController: ObservableObject {
@@ -211,11 +242,13 @@ struct DesktopWebView: UIViewRepresentable {
         userContent.addUserScript(bootScript)
         config.userContentController = userContent
 
-        let webView = WKWebView(frame: .zero, configuration: config)
+        let webView = CleanDesktopWKWebView(frame: .zero, configuration: config)
         webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
-        webView.allowsBackForwardNavigationGestures = true
+        // Disable browser back/forward edge swipe (prevents accidental exit in SPA);
+        // replace left-edge swipe with native DSH sidebar toggle!
+        webView.allowsBackForwardNavigationGestures = false
         webView.allowsLinkPreview = false
         webView.scrollView.bouncesZoom = true
         webView.scrollView.bounces = false
@@ -225,6 +258,16 @@ struct DesktopWebView: UIViewRepresentable {
         webView.isOpaque = true
         webView.backgroundColor = .systemBackground
         webView.scrollView.backgroundColor = .systemBackground
+        webView.stripInputAccessoryBar()
+
+        // Left-edge swipe gesture -> toggle DSH PC sidebar smoothly
+        let edgeSwipe = UIScreenEdgePanGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleLeftEdgeSwipe(_:))
+        )
+        edgeSwipe.edges = .left
+        edgeSwipe.delegate = context.coordinator
+        webView.addGestureRecognizer(edgeSwipe)
 
         context.coordinator.attachObservers(to: webView)
         controller.webView = webView
@@ -244,7 +287,7 @@ struct DesktopWebView: UIViewRepresentable {
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate, UIGestureRecognizerDelegate {
         private let targetHost: String?
         var allowSelfSignedForTargetHost: Bool
         private let controller: WebController
@@ -254,6 +297,32 @@ struct DesktopWebView: UIViewRepresentable {
         private var downloadDestinations: [ObjectIdentifier: URL] = [:]
         private var keyboardHideObserver: NSObjectProtocol?
         private weak var trackedWebView: WKWebView?
+        private var edgeSwipeTriggered = false
+
+        @objc func handleLeftEdgeSwipe(_ gesture: UIScreenEdgePanGestureRecognizer) {
+            let tx = gesture.translation(in: gesture.view).x
+            switch gesture.state {
+            case .began:
+                edgeSwipeTriggered = false
+            case .changed:
+                if !edgeSwipeTriggered && tx > 46 {
+                    edgeSwipeTriggered = true
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    controller.toggleSidebar()
+                }
+            case .ended, .cancelled, .failed:
+                edgeSwipeTriggered = false
+            default:
+                break
+            }
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
 
         init(
             targetHost: String?,
@@ -392,6 +461,7 @@ struct DesktopWebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             controller.isOnline = true
             controller.errorMessage = nil
+            (webView as? CleanDesktopWKWebView)?.stripInputAccessoryBar()
         }
 
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {

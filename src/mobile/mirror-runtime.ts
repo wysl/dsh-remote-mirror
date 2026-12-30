@@ -292,6 +292,7 @@ declare global {
     root.style.setProperty('--dsh-rm-full-height', `${targetHeightPx}px`);
     root.classList.toggle('dsh-rm-safe-top', prefs.topSafePadding);
     root.classList.toggle('dsh-rm-fit-x', prefs.viewMode !== 'native');
+    root.classList.toggle('dsh-rm-ios-touch', isTouchDevice);
     if (prefs.viewMode !== 'native' && window.scrollX !== 0) {
       window.scrollTo(0, window.scrollY);
     }
@@ -330,6 +331,46 @@ declare global {
     html.dsh-rm-safe-top body {
       padding-top: env(safe-area-inset-top, 0px);
       padding-bottom: env(safe-area-inset-bottom, 0px);
+    }
+    /* iPhone touch ergonomics: preserve 100% PC layout while making sidebar rows, tiny corner icons,
+       composer action strip, and bottom footer effortless to tap on 6.1"-6.9" screens */
+    html.dsh-rm-ios-touch aside button,
+    html.dsh-rm-ios-touch aside a,
+    html.dsh-rm-ios-touch [class*="sidebar" i] li,
+    html.dsh-rm-ios-touch [class*="sidebar" i] [role="button"] {
+      min-height: 36px;
+    }
+    /* Make tiny top-left/top-right sidebar icons and hover-only '...' buttons easy to tap with thumb */
+    html.dsh-rm-ios-touch header button,
+    html.dsh-rm-ios-touch aside button[aria-label],
+    html.dsh-rm-ios-touch [class*="sidebar" i] button {
+      min-width: 30px;
+      min-height: 30px;
+    }
+    html.dsh-rm-ios-touch [class*="sidebar" i] [class*="action" i],
+    html.dsh-rm-ios-touch [class*="sidebar" i] [class*="more" i] {
+      opacity: 0.78 !important;
+      visibility: visible !important;
+    }
+    /* Bottom breathing room so sidebar footer & composer never collide with Home Indicator */
+    html.dsh-rm-ios-touch aside,
+    html.dsh-rm-ios-touch [class*="sidebar" i] {
+      padding-bottom: max(10px, env(safe-area-inset-bottom, 0px));
+    }
+    /* Composer bottom bar: allow clean wrapping & prevent model pill from crushing Send button */
+    html.dsh-rm-ios-touch [class*="composer" i] footer,
+    html.dsh-rm-ios-touch [class*="composer" i] [class*="toolbar" i],
+    html.dsh-rm-ios-touch [class*="composer" i] [class*="actions" i],
+    html.dsh-rm-ios-touch form [class*="footer" i] {
+      flex-wrap: wrap !important;
+      row-gap: 6px;
+      column-gap: 6px;
+    }
+    html.dsh-rm-ios-touch [class*="composer" i] button[type="submit"],
+    html.dsh-rm-ios-touch button[aria-label*="发送"],
+    html.dsh-rm-ios-touch button[aria-label*="Send" i] {
+      min-width: 36px;
+      min-height: 36px;
     }
     /* Crisp touch scrolling inside internal DSH panes */
     * {
