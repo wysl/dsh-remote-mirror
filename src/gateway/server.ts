@@ -362,7 +362,7 @@ function buildMirrorInjection(config: GatewayConfig): string {
     desktopViewportWidth: config.desktopViewportWidth || 1366,
     healthPath: '/__dsh_remote/health',
     logoutPath: '/__auth/logout',
-    version: '0.4.4',
+    version: '0.4.5',
   });
   return [
     `<!-- dsh-remote-mirror iOS 26/27 & Full PC Layout Layer -->`,

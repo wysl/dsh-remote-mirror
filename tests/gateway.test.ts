@@ -401,10 +401,13 @@ describe('DSH Remote Mirror single-port HTTPS + WS gateway', () => {
     expect(xssRes.headers['content-security-policy']).toContain("frame-ancestors 'none'");
     expect(xssRes.body).not.toContain('</script><script>alert(1)</script>');
 
-    // 2. Open redirect //evil.com is sanitized back to /
+    // 2. Open redirect //evil.com is sanitized back to /, and inline login <script> parses cleanly (no SyntaxError)
     const openRedirRes = await httpsRequest(gwPort, '/__auth/login?next=' + encodeURIComponent('//evil.com/phish'));
     expect(openRedirRes.status).toBe(200);
     expect(openRedirRes.body).toContain('data-redirect="/"');
+    const scriptMatch = openRedirRes.body.match(/<script>([\s\S]*?)<\/script>/);
+    expect(scriptMatch).not.toBeNull();
+    expect(() => new vm.Script(scriptMatch![1])).not.toThrow();
 
     // 3. TOTP replay rejection + password max length
     const tmpAuthDir = mkdtempSync(join(tmpdir(), 'dsh-rm-sec2-'));

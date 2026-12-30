@@ -195,7 +195,7 @@ export function renderAuthPage(opts: LoginPageOptions): string {
             <button type="button" class="tab" data-mode="pin">6 位配对码</button>
           </div>
 
-          <form id="form-password">
+          <form id="form-password" method="post" action="/__auth/login">
             <label for="pwd">管理员密码</label>
             <input id="pwd" name="password" type="password" autocomplete="current-password" required placeholder="输入在 PC 端设置的密码" />
             ${
@@ -209,7 +209,7 @@ export function renderAuthPage(opts: LoginPageOptions): string {
             <button class="submit" type="submit">验证并进入完整 PC 桌面</button>
           </form>
 
-          <form id="form-pin" class="hidden">
+          <form id="form-pin" method="post" action="/__auth/pair" class="hidden">
             <label for="pin">PC 端一次性配对码</label>
             <input id="pin" name="pin" type="text" inputmode="numeric" maxlength="6" required placeholder="输入 6 位数字配对码" />
             <label for="label-pin">设备名称（可选）</label>
@@ -234,7 +234,10 @@ export function renderAuthPage(opts: LoginPageOptions): string {
     (function () {
       const cardEl = document.getElementById('auth-card');
       const rawRedirect = (cardEl && cardEl.getAttribute('data-redirect')) || '/';
-      const redirectTo = /^\/(?!\/|\\)/.test(rawRedirect) ? rawRedirect : '/';
+      const redirectTo =
+        rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') && rawRedirect.indexOf('\\\\') === -1
+          ? rawRedirect
+          : '/';
       const tabs = document.querySelectorAll('.tab');
       const formPwd = document.getElementById('form-password');
       const formPin = document.getElementById('form-pin');
