@@ -14,8 +14,9 @@ struct WorkspaceView: View {
     @State private var showTrackpad = false
     @State private var keepScreenAwake: Bool
 
-    // Handle style: "edge" (ultra-slim 5x32 edge grip, default, zero bubble cover), "hidden" (pure gesture), "dot" (28x28)
-    @AppStorage("dsh_rm_handle_style") private var handleStyle: String = "edge"
+    // Handle style: "hidden" (default — zero extra bars, right-edge swipe left opens console),
+    // "edge" (distinct frosted chevron pull-tab, never mistaken for a scrollbar), "dot" (28x28)
+    @AppStorage("dsh_rm_handle_style_v2") private var handleStyle: String = "hidden"
     @AppStorage("dsh_rm_handle_x") private var handleXFraction: Double = 0.99
     @AppStorage("dsh_rm_handle_y") private var handleYFraction: Double = 0.78
     @AppStorage("dsh_rm_auto_collapse_input") private var autoCollapseOnInput: Bool = true
@@ -136,12 +137,13 @@ struct WorkspaceView: View {
         let safeW = max(size.width, 320)
         let safeH = max(size.height, 320)
         let isEdgeGrip = handleStyle == "edge"
-        let marginX: CGFloat = isEdgeGrip ? 8 : 22
+        let marginX: CGFloat = isEdgeGrip ? 9 : 22
         let marginY: CGFloat = 22
 
         let clampedX = max(marginX, min(safeW - marginX, safeW * CGFloat(handleXFraction)))
         let clampedY = max(marginY, min(safeH - marginY, safeH * CGFloat(handleYFraction)))
         let isDark = webController.isDarkPage
+        let onLeftEdge = clampedX < safeW * 0.5
 
         return Button {
             hapticLight.impactOccurred()
@@ -149,9 +151,43 @@ struct WorkspaceView: View {
         } label: {
             Group {
                 if isEdgeGrip {
-                    Capsule()
-                        .fill(isDark ? Color.white.opacity(0.45) : Color.black.opacity(0.28))
-                        .frame(width: 5, height: 32)
+                    ZStack {
+                        Group {
+                            if reduceTransparency {
+                                UnevenRoundedRectangle(
+                                    topLeadingRadius: onLeftEdge ? 0 : 9,
+                                    bottomLeadingRadius: onLeftEdge ? 0 : 9,
+                                    bottomTrailingRadius: onLeftEdge ? 9 : 0,
+                                    topTrailingRadius: onLeftEdge ? 9 : 0
+                                )
+                                .fill(Color(.secondarySystemBackground))
+                            } else {
+                                UnevenRoundedRectangle(
+                                    topLeadingRadius: onLeftEdge ? 0 : 9,
+                                    bottomLeadingRadius: onLeftEdge ? 0 : 9,
+                                    bottomTrailingRadius: onLeftEdge ? 9 : 0,
+                                    topTrailingRadius: onLeftEdge ? 9 : 0
+                                )
+                                .fill(.regularMaterial)
+                            }
+                        }
+                        .frame(width: 18, height: 36)
+                        .overlay(
+                            UnevenRoundedRectangle(
+                                topLeadingRadius: onLeftEdge ? 0 : 9,
+                                bottomLeadingRadius: onLeftEdge ? 0 : 9,
+                                bottomTrailingRadius: onLeftEdge ? 9 : 0,
+                                topTrailingRadius: onLeftEdge ? 9 : 0
+                            )
+                            .stroke(Color.primary.opacity(0.14), lineWidth: 0.5)
+                        )
+                        .shadow(color: .black.opacity(isDark ? 0.28 : 0.1), radius: 4, y: 1)
+
+                        Image(systemName: onLeftEdge ? "chevron.compact.right" : "chevron.compact.left")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .opacity(showControlsSheet || isDragging ? 0.96 : 0.72)
                 } else {
                     ZStack {
                         Group {
@@ -320,8 +356,8 @@ struct WorkspaceView: View {
                     }
 
                     Picker("悬浮控制钮", selection: $handleStyle) {
-                        Text("极简贴边条").tag("edge")
                         Text("隐藏(右滑呼出)").tag("hidden")
+                        Text("贴边拉耳").tag("edge")
                         Text("悬浮圆点").tag("dot")
                     }
                     .pickerStyle(.segmented)

@@ -369,4 +369,70 @@ describe('DSH Remote Mirror single-port HTTPS + WS gateway', () => {
     });
     expect([401, 429]).toContain(afterBurn.status);
   });
+
+  it('prevents reflected XSS, open redirect, double-slash proxy bypass, TOTP replay, and oversized passwords', async () => {
+    // 1. Login page escapes </script> breakout and sends CSP header
+    const xssRes = await httpsRequest(
+      gwPort,
+      '/__auth/login?next=' + encodeURIComponent('/</script><script>alert(1)</script>'),
+    );
+    expect(xssRes.status).toBe(200);
+    expect(xssRes.headers['content-security-policy']).toContain("frame-ancestors 'none'");
+    expect(xssRes.body).not.toContain('</script><script>alert(1)</script>');
+
+    // 2. Open redirect //evil.com is sanitized back to /
+    const openRedirRes = await httpsRequest(gwPort, '/__auth/login?next=' + encodeURIComponent('//evil.com/phish'));
+    expect(openRedirRes.status).toBe(200);
+    expect(openRedirRes.body).toContain('data-redirect="/"');
+
+    // 3. TOTP replay rejection + password max length
+    const tmpAuthDir = mkdtempSync(join(tmpdir(), 'dsh-rm-sec2-'));
+    try {
+      const store = new AuthStore(tmpAuthDir);
+      expect(() => store.setPassword('a'.repeat(300))).toThrow();
+      store.setPassword('StrongPass#2026');
+      const { secret } = store.setupTotp('SecTest');
+      const code = generateTotpCode(secret);
+      expect(store.enableTotp(code)).toBe(true);
+
+      // First use succeeds
+      const first = store.verifyCredentials('StrongPass#2026', code);
+      expect(first.ok).toBe(true);
+
+      // Immediate replay of exact same TOTP code must fail
+      const replay = store.verifyCredentials('StrongPass#2026', code);
+      expect(replay.ok).toBe(false);
+      expect(replay.reason).toBe('TOTP_REPLAYED');
+
+      // Password rotation revokes all existing sessions
+      const sess = store.createSession({ label: 'OldPhone', userAgent: 'iOS', ip: '127.0.0.1', ttlDays: 7 });
+      expect(store.validateSessionCookie(sess.cookieValue)).not.toBeNull();
+      const rotated = store.setPassword('NewStrongPass#2026');
+      expect(rotated.revokedSessions).toBe(1);
+      expect(store.validateSessionCookie(sess.cookieValue)).toBeNull();
+    } finally {
+      rmSync(tmpAuthDir, { recursive: true, force: true });
+    }
+
+    // 4. Internal double-slash bypass attempt on blocked management prefix must return 403
+    const fresh = authStore.createPairingTicket('SlashTest');
+    authStore.clearFailures('127.0.0.1');
+    const paired = await httpsRequest(gwPort, '/__auth/pair', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ pin: fresh.pin }),
+    });
+    expect(paired.status).toBe(200);
+    const cookieHeader = (Array.isArray(paired.headers['set-cookie'])
+      ? paired.headers['set-cookie'][0]
+      : paired.headers['set-cookie'] || ''
+    ).split(';')[0];
+
+    const doubleSlashAttempt = await httpsRequest(gwPort, '/plugins//dsh-remote-mirror/api/config', {
+      method: 'POST',
+      headers: { cookie: cookieHeader, 'content-type': 'application/json' },
+      body: JSON.stringify({ port: 9999 }),
+    });
+    expect(doubleSlashAttempt.status).toBe(403);
+  });
 });

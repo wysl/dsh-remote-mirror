@@ -214,8 +214,11 @@ export function apply(ctx: CordisContextLike, rawConfig: Record<string, unknown>
             if (req.method === 'POST' && subPath === '/auth/password') {
               const body = await readBody(req);
               const password = typeof body.password === 'string' ? body.password : '';
-              authStore.setPassword(password);
-              sendJson(res, 200, { ok: true, configured: authStore.isConfigured() });
+              const { revokedSessions } = authStore.setPassword(password);
+              if (revokedSessions > 0) {
+                gateway.disconnectAllSessions();
+              }
+              sendJson(res, 200, { ok: true, configured: authStore.isConfigured(), revokedSessions });
               return;
             }
 

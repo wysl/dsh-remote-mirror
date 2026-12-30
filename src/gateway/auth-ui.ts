@@ -15,8 +15,19 @@ function esc(str: string): string {
     .replace(/'/g, '&#39;');
 }
 
+export function sanitizeRedirectPath(raw: unknown): string {
+  if (typeof raw !== 'string') return '/';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return '/';
+  // Must be a single-slash relative path: disallow protocol-relative //evil.com, /\evil.com, and control chars
+  if (!/^\/(?!\/|\\)/.test(trimmed) || /[\u0000-\u001f\u007f]/.test(trimmed)) {
+    return '/';
+  }
+  return trimmed;
+}
+
 export function renderAuthPage(opts: LoginPageOptions): string {
-  const redirect = opts.redirectTo && opts.redirectTo.startsWith('/') ? opts.redirectTo : '/';
+  const redirect = sanitizeRedirectPath(opts.redirectTo);
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -164,7 +175,7 @@ export function renderAuthPage(opts: LoginPageOptions): string {
   </style>
 </head>
 <body>
-  <main class="card">
+  <main class="card" id="auth-card" data-redirect="${esc(redirect)}">
     <div class="brand">
       <img src="/__dsh_remote/icon.svg" alt="DSH Remote" />
       <div>
@@ -221,7 +232,9 @@ export function renderAuthPage(opts: LoginPageOptions): string {
 
   <script>
     (function () {
-      const redirectTo = ${JSON.stringify(redirect)};
+      const cardEl = document.getElementById('auth-card');
+      const rawRedirect = (cardEl && cardEl.getAttribute('data-redirect')) || '/';
+      const redirectTo = /^\/(?!\/|\\)/.test(rawRedirect) ? rawRedirect : '/';
       const tabs = document.querySelectorAll('.tab');
       const formPwd = document.getElementById('form-password');
       const formPin = document.getElementById('form-pin');

@@ -5,6 +5,7 @@ import {
   buildTotpUri,
   generateTotpSecret,
   hashPassword,
+  MAX_PASSWORD_LENGTH,
   randomPin,
   randomToken,
   safeEqualStr,
@@ -12,7 +13,7 @@ import {
   signValue,
   verifyPassword,
   verifySignedValue,
-  verifyTotp,
+  verifyTotpWithStep,
 } from './crypto.js';
 import type { DeviceSession, PairingTicket, PersistedAuthState } from '../types.js';
 
@@ -33,9 +34,13 @@ interface InternalPairingTicket extends PairingTicket {
   failedAttempts: number;
 }
 
+export interface PersistedAuthStateExtended extends PersistedAuthState {
+  lastTotpStep?: number;
+}
+
 export class AuthStore {
   private readonly filePath: string;
-  private state: PersistedAuthState;
+  private state: PersistedAuthStateExtended;
   private readonly pairingTickets = new Map<string, InternalPairingTicket>();
   private readonly rateLimits = new Map<string, RateEntry>();
 
@@ -44,10 +49,10 @@ export class AuthStore {
     this.state = this.load();
   }
 
-  private load(): PersistedAuthState {
+  private load(): PersistedAuthStateExtended {
     if (existsSync(this.filePath)) {
       try {
-        const raw = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<PersistedAuthState>;
+        const raw = JSON.parse(readFileSync(this.filePath, 'utf8')) as Partial<PersistedAuthStateExtended>;
         if (raw && raw.schemaVersion === 1 && typeof raw.cookieSecret === 'string') {
           return {
             schemaVersion: 1,
@@ -55,6 +60,7 @@ export class AuthStore {
             passwordHash: typeof raw.passwordHash === 'string' ? raw.passwordHash : null,
             totpEnabled: raw.totpEnabled === true,
             totpSecret: typeof raw.totpSecret === 'string' ? raw.totpSecret : null,
+            lastTotpStep: typeof raw.lastTotpStep === 'number' ? raw.lastTotpStep : -1,
             sessions: Array.isArray(raw.sessions) ? raw.sessions : [],
             updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
           };
@@ -63,12 +69,13 @@ export class AuthStore {
         // Fall through to clean initialization if corrupted
       }
     }
-    const fresh: PersistedAuthState = {
+    const fresh: PersistedAuthStateExtended = {
       schemaVersion: 1,
       cookieSecret: randomToken(32),
       passwordHash: null,
       totpEnabled: false,
       totpSecret: null,
+      lastTotpStep: -1,
       sessions: [],
       updatedAt: Date.now(),
     };
@@ -92,26 +99,42 @@ export class AuthStore {
     return this.state.totpEnabled && Boolean(this.state.totpSecret);
   }
 
-  setPassword(newPassword: string): void {
+  setPassword(newPassword: string): { revokedSessions: number } {
     if (typeof newPassword !== 'string' || newPassword.length < 8) {
       throw new Error('Password must be at least 8 characters long.');
     }
+    if (newPassword.length > MAX_PASSWORD_LENGTH) {
+      throw new Error(`Password must be at most ${MAX_PASSWORD_LENGTH} characters long.`);
+    }
+    const hadPassword = Boolean(this.state.passwordHash);
     this.state.passwordHash = hashPassword(newPassword);
+    let revokedSessions = 0;
+    if (hadPassword && this.state.sessions.length > 0) {
+      // Rotate cookie secret & revoke old sessions on password change
+      revokedSessions = this.state.sessions.length;
+      this.state.sessions = [];
+      this.state.cookieSecret = randomToken(32);
+    }
     this.save();
+    return { revokedSessions };
   }
 
   setupTotp(accountLabel = 'DSH-PC'): { secret: string; uri: string } {
     const secret = generateTotpSecret();
     this.state.totpSecret = secret;
     this.state.totpEnabled = false;
+    this.state.lastTotpStep = -1;
     this.save();
     return { secret, uri: buildTotpUri(secret, accountLabel) };
   }
 
   enableTotp(code: string): boolean {
     if (!this.state.totpSecret) return false;
-    if (!verifyTotp(this.state.totpSecret, code)) return false;
+    const matchedStep = verifyTotpWithStep(this.state.totpSecret, code);
+    if (matchedStep === null) return false;
     this.state.totpEnabled = true;
+    // Allow first login with the next time step (do not consume enrollment code to avoid locking out immediate login if same 30s)
+    this.state.lastTotpStep = matchedStep - 1;
     this.save();
     return true;
   }
@@ -119,6 +142,7 @@ export class AuthStore {
   disableTotp(): void {
     this.state.totpEnabled = false;
     this.state.totpSecret = null;
+    this.state.lastTotpStep = -1;
     this.save();
   }
 
@@ -173,9 +197,19 @@ export class AuthStore {
       return { ok: false, reason: 'INVALID_PASSWORD' };
     }
     if (this.isTotpEnabled()) {
-      if (!totpCode || !this.state.totpSecret || !verifyTotp(this.state.totpSecret, totpCode)) {
+      if (!totpCode || !this.state.totpSecret) {
         return { ok: false, reason: 'INVALID_TOTP' };
       }
+      const matchedStep = verifyTotpWithStep(this.state.totpSecret, totpCode);
+      if (matchedStep === null) {
+        return { ok: false, reason: 'INVALID_TOTP' };
+      }
+      // RFC 6238 anti-replay: reject reusing a TOTP code from the same or earlier 30s step
+      if (typeof this.state.lastTotpStep === 'number' && matchedStep <= this.state.lastTotpStep) {
+        return { ok: false, reason: 'TOTP_REPLAYED' };
+      }
+      this.state.lastTotpStep = matchedStep;
+      this.save();
     }
     return { ok: true };
   }

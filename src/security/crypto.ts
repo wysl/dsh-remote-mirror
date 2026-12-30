@@ -4,6 +4,7 @@ const SCRYPT_N = 16384;
 const SCRYPT_R = 8;
 const SCRYPT_P = 1;
 const KEY_LEN = 64;
+export const MAX_PASSWORD_LENGTH = 256;
 
 export function randomToken(bytes = 32): string {
   return randomBytes(bytes).toString('base64url');
@@ -27,12 +28,18 @@ export function safeEqualStr(a: string, b: string): boolean {
 }
 
 export function hashPassword(password: string): string {
+  if (password.length > MAX_PASSWORD_LENGTH) {
+    throw new Error(`Password must be at most ${MAX_PASSWORD_LENGTH} characters long.`);
+  }
   const salt = randomBytes(16).toString('base64url');
   const derived = scryptSync(password, salt, KEY_LEN, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
   return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt}$${derived.toString('base64url')}`;
 }
 
 export function verifyPassword(password: string, encoded: string): boolean {
+  if (typeof password !== 'string' || password.length === 0 || password.length > MAX_PASSWORD_LENGTH) {
+    return false;
+  }
   const parts = encoded.split('$');
   if (parts.length !== 6 || parts[0] !== 'scrypt') return false;
   const N = Number(parts[1]);
@@ -40,7 +47,18 @@ export function verifyPassword(password: string, encoded: string): boolean {
   const p = Number(parts[3]);
   const salt = parts[4];
   const expected = Buffer.from(parts[5], 'base64url');
-  if (!Number.isFinite(N) || !Number.isFinite(r) || !Number.isFinite(p) || expected.length !== KEY_LEN) {
+  if (
+    !Number.isInteger(N) ||
+    !Number.isInteger(r) ||
+    !Number.isInteger(p) ||
+    N < 1024 ||
+    N > 65536 ||
+    r < 1 ||
+    r > 16 ||
+    p < 1 ||
+    p > 4 ||
+    expected.length !== KEY_LEN
+  ) {
     return false;
   }
   const actual = scryptSync(password, salt, KEY_LEN, { N, r, p });
@@ -122,14 +140,26 @@ export function generateTotpCode(secretBase32: string, timestampMs = Date.now(),
   return String(code).padStart(6, '0');
 }
 
-export function verifyTotp(secretBase32: string, code: string, window = 1, timestampMs = Date.now()): boolean {
+export function verifyTotpWithStep(
+  secretBase32: string,
+  code: string,
+  window = 1,
+  timestampMs = Date.now(),
+  stepSec = 30,
+): number | null {
   const normalized = code.replace(/\s+/g, '');
-  if (!/^\d{6}$/.test(normalized)) return false;
+  if (!/^\d{6}$/.test(normalized)) return null;
+  const baseStep = Math.floor(timestampMs / 1000 / stepSec);
   for (let delta = -window; delta <= window; delta++) {
-    const candidate = generateTotpCode(secretBase32, timestampMs + delta * 30_000);
-    if (safeEqualStr(candidate, normalized)) return true;
+    const candidateStep = baseStep + delta;
+    const candidate = generateTotpCode(secretBase32, candidateStep * stepSec * 1000, stepSec);
+    if (safeEqualStr(candidate, normalized)) return candidateStep;
   }
-  return false;
+  return null;
+}
+
+export function verifyTotp(secretBase32: string, code: string, window = 1, timestampMs = Date.now()): boolean {
+  return verifyTotpWithStep(secretBase32, code, window, timestampMs) !== null;
 }
 
 export function buildTotpUri(secretBase32: string, accountLabel = 'DSH-PC', issuer = 'DSH Remote Mirror'): string {

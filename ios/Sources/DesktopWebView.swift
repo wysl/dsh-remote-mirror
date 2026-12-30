@@ -244,8 +244,18 @@ struct DesktopWebView: UIViewRepresentable {
           screenWidthPt: \(Int(initW)),
           screenHeightPt: \(Int(initH)),
           deviceTier: '\(escapedTier)',
-          version: '0.4.1'
+          version: '0.4.2'
         };
+        (function () {
+          if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && !CSS.__dshRmPatchedOverflowAnchor) {
+            var origSupports = CSS.supports.bind(CSS);
+            CSS.__dshRmPatchedOverflowAnchor = true;
+            CSS.supports = function (prop, val) {
+              if (typeof prop === 'string' && prop.toLowerCase().indexOf('overflow-anchor') !== -1) return false;
+              return arguments.length >= 2 ? origSupports(prop, val) : origSupports(prop);
+            };
+          }
+        })();
         """
         let bootScript = WKUserScript(source: bootJs, injectionTime: .atDocumentStart, forMainFrameOnly: true)
         userContent.addUserScript(bootScript)
@@ -261,6 +271,8 @@ struct DesktopWebView: UIViewRepresentable {
         webView.allowsLinkPreview = false
         webView.scrollView.bouncesZoom = true
         webView.scrollView.bounces = false
+        webView.scrollView.showsVerticalScrollIndicator = false
+        webView.scrollView.showsHorizontalScrollIndicator = false
         webView.scrollView.keyboardDismissMode = .interactive
         webView.scrollView.minimumZoomScale = 0.22
         webView.scrollView.maximumZoomScale = 3.5

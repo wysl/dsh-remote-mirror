@@ -9,9 +9,13 @@ import type { GatewayConfig, GatewayStatus } from '../types.js';
 import type { AuthStore } from '../security/state.js';
 import { buildIosMobileConfig, detectLanIps, resolveTlsCredentials, type ResolvedTlsCredentials } from '../security/tls.js';
 import type { DshUpstreamResolver } from './dsh-upstream.js';
-import { renderAuthPage } from './auth-ui.js';
+import { renderAuthPage, sanitizeRedirectPath } from './auth-ui.js';
 
 export const SESSION_COOKIE_NAME = '__dsh_rm_sess';
+
+const MAX_HTML_INJECT_BYTES = 5 * 1024 * 1024;
+const AUTH_PAGE_CSP =
+  "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
 
 const HOP_BY_HOP_HEADERS = new Set([
   'connection',
@@ -100,12 +104,13 @@ function isSafeProxyPath(rawPathname: string, searchParams: URLSearchParams): bo
   } catch {
     return false;
   }
-  if (!decoded.startsWith('/') || decoded.startsWith('//') || /[\\\u0000-\u001f\u007f]/.test(decoded)) {
+  if (!decoded.startsWith('/') || decoded.includes('//') || /[\\\u0000-\u001f\u007f]/.test(decoded)) {
     return false;
   }
-  const segments = decoded.split('/');
+  const normalized = decoded.replace(/\/{2,}/g, '/');
+  const segments = normalized.split('/');
   if (segments.some((s) => s === '.' || s === '..')) return false;
-  const lower = decoded.toLowerCase();
+  const lower = normalized.toLowerCase();
   for (const blocked of BLOCKED_PROXY_PREFIXES) {
     if (lower === blocked || lower.startsWith(`${blocked}/`)) {
       return false;
@@ -302,6 +307,11 @@ export class RemoteMirrorGateway {
           handler,
         )
       : http.createServer(handler);
+
+    // Protect against slowloris / hung header attacks while allowing long-lived SSE streams
+    this.server.headersTimeout = 15_000;
+    this.server.keepAliveTimeout = 65_000;
+    this.server.requestTimeout = 300_000;
 
     this.server.on('upgrade', (req, socket, head) => {
       void this.handleUpgrade(req, socket, head).catch((err) => {
@@ -656,7 +666,8 @@ self.addEventListener('fetch', () => {});
 
   private async handleAuthLogin(req: IncomingMessage, res: ServerResponse, urlObj: URL): Promise<void> {
     if (req.method === 'GET') {
-      const next = urlObj.searchParams.get('next') || '/';
+      res.setHeader('content-security-policy', AUTH_PAGE_CSP);
+      const next = sanitizeRedirectPath(urlObj.searchParams.get('next') || '/');
       sendHtml(
         res,
         200,
@@ -694,17 +705,19 @@ self.addEventListener('fetch', () => {});
     const password = typeof body.password === 'string' ? body.password : '';
     const totp = typeof body.totp === 'string' ? body.totp : undefined;
     const label = typeof body.label === 'string' ? body.label.trim() : '';
-    const redirect = typeof body.redirect === 'string' && body.redirect.startsWith('/') ? body.redirect : '/';
+    const redirect = sanitizeRedirectPath(body.redirect);
 
     const check = this.authStore.verifyCredentials(password, totp);
     if (!check.ok) {
       this.authStore.recordFailure(clientIp);
       const msg =
-        check.reason === 'INVALID_TOTP'
-          ? '动态验证码 (TOTP) 不正确'
-          : check.reason === 'AUTH_NOT_CONFIGURED'
-            ? 'PC 端尚未配置认证密码'
-            : '密码不正确';
+        check.reason === 'TOTP_REPLAYED'
+          ? '该动态验证码已被使用，请等待下一个 30 秒周期的新验证码'
+          : check.reason === 'INVALID_TOTP'
+            ? '动态验证码 (TOTP) 不正确'
+            : check.reason === 'AUTH_NOT_CONFIGURED'
+              ? 'PC 端尚未配置认证密码'
+              : '密码不正确';
       sendJson(res, 401, { ok: false, error: msg });
       return;
     }
@@ -779,7 +792,7 @@ self.addEventListener('fetch', () => {});
     const pin = typeof body.pin === 'string' ? body.pin : undefined;
     const token = typeof body.token === 'string' ? body.token : undefined;
     const label = typeof body.label === 'string' ? body.label.trim() : undefined;
-    const redirect = typeof body.redirect === 'string' && body.redirect.startsWith('/') ? body.redirect : '/';
+    const redirect = sanitizeRedirectPath(body.redirect);
 
     const redeemed = this.authStore.redeemPairingTicket({
       pin,
@@ -910,10 +923,42 @@ self.addEventListener('fetch', () => {});
             outHeaders[lower] = v;
           }
 
-          if (isHtml && (!contentEncoding || contentEncoding === 'identity')) {
+          const declaredLen = Number(upstreamRes.headers['content-length'] || 0);
+          const canBufferHtml =
+            isHtml &&
+            (!contentEncoding || contentEncoding === 'identity') &&
+            (!Number.isFinite(declaredLen) || declaredLen <= MAX_HTML_INJECT_BYTES);
+
+          if (canBufferHtml) {
             const chunks: Buffer[] = [];
-            upstreamRes.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+            let bufferedBytes = 0;
+            let overflowed = false;
+            upstreamRes.on('data', (c) => {
+              const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+              if (overflowed) {
+                res.write(buf);
+                return;
+              }
+              bufferedBytes += buf.length;
+              if (bufferedBytes > MAX_HTML_INJECT_BYTES) {
+                overflowed = true;
+                res.statusCode = upstreamRes.statusCode || 200;
+                for (const [k, v] of Object.entries(outHeaders)) {
+                  res.setHeader(k, v);
+                }
+                for (const prev of chunks) res.write(prev);
+                chunks.length = 0;
+                res.write(buf);
+                return;
+              }
+              chunks.push(buf);
+            });
             upstreamRes.on('end', () => {
+              if (overflowed) {
+                res.end();
+                resolveProxy();
+                return;
+              }
               const rawHtml = Buffer.concat(chunks).toString('utf8');
               const injected = injectMirrorIntoHtml(rawHtml, this.config);
               res.statusCode = upstreamRes.statusCode || 200;
@@ -937,6 +982,16 @@ self.addEventListener('fetch', () => {});
           upstreamRes.on('error', rejectProxy);
         },
       );
+
+      // Abort upstream request promptly if mobile client disconnects mid-request
+      const onClientClose = () => {
+        if (!res.writableEnded) {
+          upstreamReq.destroy();
+          resolveProxy();
+        }
+      };
+      req.once('aborted', onClientClose);
+      res.once('close', onClientClose);
 
       upstreamReq.on('error', (err) => {
         this.logger?.warn?.('[dsh-remote-mirror] Upstream HTTP proxy error:', err.message);
@@ -1028,15 +1083,24 @@ self.addEventListener('fetch', () => {});
 
       const pendingClientFrames: Array<{ data: RawData; isBinary: boolean }> = [];
       let closed = false;
+      let isAlive = true;
 
-      // Heartbeat for iOS 26/27 Safari WebSocket stability
+      clientWs.on('pong', () => {
+        isAlive = true;
+      });
+
+      // Heartbeat with dead-socket reaping so half-open mobile sockets never exhaust MAX_WS_PER_SESSION
       const pingTimer = setInterval(() => {
-        if (clientWs.readyState === WebSocket.OPEN) {
-          try {
-            clientWs.ping();
-          } catch {
-            // ignore
-          }
+        if (clientWs.readyState !== WebSocket.OPEN) return;
+        if (!isAlive) {
+          closeBoth(1001, 'Heartbeat timeout');
+          return;
+        }
+        isAlive = false;
+        try {
+          clientWs.ping();
+        } catch {
+          closeBoth(1001, 'Ping failed');
         }
       }, 25_000);
 
@@ -1087,6 +1151,12 @@ self.addEventListener('fetch', () => {});
         }
       });
 
+      upstreamWs.on('unexpected-response', (_req, upstreamRes) => {
+        if (upstreamRes.statusCode === 401 || upstreamRes.statusCode === 403) {
+          this.upstream.invalidate();
+        }
+        closeBoth(1011, 'Upstream rejected upgrade');
+      });
       upstreamWs.on('close', (code, reason) => closeBoth(code, reason.toString()));
       clientWs.on('close', (code, reason) => closeBoth(code, reason.toString()));
       upstreamWs.on('error', () => closeBoth(1011, 'Upstream error'));

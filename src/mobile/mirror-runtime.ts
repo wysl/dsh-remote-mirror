@@ -71,7 +71,7 @@ declare global {
     desktopViewportWidth: window.__DSH_NATIVE_APP__?.desktopWidth || 1366,
     healthPath: '/__dsh_remote/health',
     logoutPath: '/__auth/logout',
-    version: '0.2.2',
+    version: '0.4.2',
   };
 
   const STORAGE_KEY = 'dsh_rm_prefs_v3';
@@ -221,6 +221,23 @@ declare global {
     'ontouchstart' in window ||
     navigator.maxTouchPoints > 0 ||
     /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
+
+  // iOS WebKit's overflow-anchor does not reliably preserve scrollTop during active WKChildScrollView
+  // momentum scrolling when DSH prepends older chat history. Returning false for overflow-anchor makes
+  // DSH defer history consumption until scroll momentum settles and use explicit semantic anchoring.
+  if (isTouchDevice && typeof CSS !== 'undefined' && typeof CSS.supports === 'function') {
+    const cssAny = CSS as unknown as Record<string, unknown>;
+    if (!cssAny.__dshRmPatchedOverflowAnchor) {
+      const origSupports = CSS.supports.bind(CSS);
+      cssAny.__dshRmPatchedOverflowAnchor = true;
+      CSS.supports = function (propOrCondition: string, value?: string): boolean {
+        if (typeof propOrCondition === 'string' && propOrCondition.toLowerCase().includes('overflow-anchor')) {
+          return false;
+        }
+        return arguments.length >= 2 ? origSupports(propOrCondition, value as string) : origSupports(propOrCondition);
+      };
+    }
+  }
 
   if (!isNativeIos && 'serviceWorker' in navigator && window.isSecureContext) {
     navigator.serviceWorker.register('/__dsh_remote/sw.js', { scope: '/' }).catch(() => {});
@@ -544,9 +561,19 @@ declare global {
       min-width: 36px;
       min-height: 36px;
     }
-    /* Crisp touch scrolling inside internal DSH panes */
-    * {
-      -webkit-overflow-scrolling: touch;
+    /* iOS touch: disable DSH's permanent desktop ::-webkit-scrollbar & gutter so only ONE clean native iOS auto-fading indicator appears */
+    html.dsh-rm-ios-touch,
+    html.dsh-rm-ios-touch * {
+      scrollbar-width: thin;
+    }
+    html.dsh-rm-ios-touch ::-webkit-scrollbar {
+      width: 0 !important;
+      height: 0 !important;
+      display: none !important;
+    }
+    html.dsh-rm-ios-touch [data-conversation-scroll] {
+      scrollbar-gutter: auto !important;
+      margin-right: 0 !important;
     }
     #dsh-rm-cursor {
       position: fixed;
@@ -1258,6 +1285,227 @@ declare global {
     },
   };
 
+  // iOS WebKit Prepend Scroll Anchor Guard:
+  // When switching into a long conversation and nudging upward, DSH prepends older history pages above the viewport.
+  // If iOS WKChildScrollView momentum clobbers scrollTop (leaving the reader near the top of the newly inserted page
+  // and triggering a cascading multi-page jump back in history), halt stale momentum and re-pin the reader's anchor row.
+  function installIosPrependScrollGuard(): void {
+    if (!isTouchDevice || typeof MutationObserver === 'undefined') return;
+
+    let scroller: HTMLElement | null = null;
+    let scrollerMo: MutationObserver | null = null;
+    let anchorEl: HTMLElement | null = null;
+    let anchorTop = 0;
+    let lastScrollHeight = 0;
+    let lastScrollTop = 0;
+    let userTouching = false;
+    let explicitJumpUntil = 0;
+    let sampleRaf = 0;
+    let watchFrames = 0;
+    let watchRaf = 0;
+    let watchEl: HTMLElement | null = null;
+    let watchTargetTop = 0;
+
+    const findVisibleAnchor = (el: HTMLElement): { node: HTMLElement; top: number } | null => {
+      const sRect = el.getBoundingClientRect();
+      if (sRect.height <= 0) return null;
+      const rows = el.querySelectorAll<HTMLElement>(
+        '[data-chat-anchor-key]:not([hidden]):not([hidden] *), [data-chat-turn]:not([hidden]):not([hidden] *)',
+      );
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i];
+        const r = row.getBoundingClientRect();
+        if (r.height > 0 && r.bottom > sRect.top + 8 && r.top < sRect.bottom - 8) {
+          return { node: row, top: r.top - sRect.top };
+        }
+      }
+      return null;
+    };
+
+    const stopMomentumAndRestore = (el: HTMLElement, delta: number): void => {
+      const prevOverflowY = el.style.overflowY;
+      el.style.overflowY = 'hidden';
+      void el.offsetHeight;
+      el.style.overflowY = prevOverflowY;
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      el.scrollTop = Math.max(0, Math.min(maxTop, el.scrollTop + delta));
+    };
+
+    const sampleAnchor = (): void => {
+      sampleRaf = 0;
+      if (!scroller || !document.body.contains(scroller)) return;
+      if (watchFrames > 0) return;
+      lastScrollHeight = scroller.scrollHeight;
+      lastScrollTop = scroller.scrollTop;
+      const distFromBottom = lastScrollHeight - lastScrollTop - scroller.clientHeight;
+      if (distFromBottom <= 60) {
+        anchorEl = null;
+        return;
+      }
+      const found = findVisibleAnchor(scroller);
+      if (found) {
+        anchorEl = found.node;
+        anchorTop = found.top;
+      }
+    };
+
+    const scheduleSample = (): void => {
+      if (sampleRaf) return;
+      sampleRaf = requestAnimationFrame(sampleAnchor);
+    };
+
+    const runWatchFrame = (): void => {
+      watchRaf = 0;
+      if (!scroller || !watchEl || watchFrames <= 0 || userTouching || Date.now() < explicitJumpUntil) {
+        watchFrames = 0;
+        watchEl = null;
+        scheduleSample();
+        return;
+      }
+      if (!scroller.contains(watchEl)) {
+        watchFrames = 0;
+        watchEl = null;
+        scheduleSample();
+        return;
+      }
+      const sRect = scroller.getBoundingClientRect();
+      const drift = watchEl.getBoundingClientRect().top - sRect.top - watchTargetTop;
+      if (drift > 140) {
+        stopMomentumAndRestore(scroller, drift);
+        lastScrollHeight = scroller.scrollHeight;
+        lastScrollTop = scroller.scrollTop;
+      }
+      watchFrames -= 1;
+      if (watchFrames > 0) {
+        watchRaf = requestAnimationFrame(runWatchFrame);
+      } else {
+        anchorEl = watchEl;
+        anchorTop = watchTargetTop;
+        watchEl = null;
+        lastScrollHeight = scroller.scrollHeight;
+        lastScrollTop = scroller.scrollTop;
+      }
+    };
+
+    const checkForPrependJump = (): void => {
+      if (!scroller || !document.body.contains(scroller)) return;
+      const curH = scroller.scrollHeight;
+      const prevH = lastScrollHeight;
+      const deltaH = curH - prevH;
+      const prevDistFromBottom = prevH - lastScrollTop - scroller.clientHeight;
+
+      if (
+        deltaH >= 180 &&
+        prevDistFromBottom > 60 &&
+        !userTouching &&
+        Date.now() > explicitJumpUntil &&
+        anchorEl &&
+        scroller.contains(anchorEl)
+      ) {
+        const sRect = scroller.getBoundingClientRect();
+        const curAnchorTop = anchorEl.getBoundingClientRect().top - sRect.top;
+        const shift = curAnchorTop - anchorTop;
+        if (shift > 140) {
+          stopMomentumAndRestore(scroller, shift);
+        }
+        // Keep watching for 4 animation frames in case UIKit momentum snaps scrollTop back on the next vsync
+        watchEl = anchorEl;
+        watchTargetTop = anchorTop;
+        watchFrames = 4;
+        if (!watchRaf) watchRaf = requestAnimationFrame(runWatchFrame);
+        lastScrollHeight = scroller.scrollHeight;
+        lastScrollTop = scroller.scrollTop;
+        return;
+      }
+
+      lastScrollHeight = curH;
+      lastScrollTop = scroller.scrollTop;
+    };
+
+    const onScrollerScroll = (): void => {
+      if (!scroller) return;
+      if (watchFrames > 0 && watchEl && !userTouching && Date.now() > explicitJumpUntil && scroller.contains(watchEl)) {
+        const drift = watchEl.getBoundingClientRect().top - scroller.getBoundingClientRect().top - watchTargetTop;
+        if (drift > 140) {
+          stopMomentumAndRestore(scroller, drift);
+          lastScrollHeight = scroller.scrollHeight;
+          lastScrollTop = scroller.scrollTop;
+          return;
+        }
+      }
+      scheduleSample();
+    };
+
+    const onTouchStart = (): void => {
+      userTouching = true;
+      watchFrames = 0;
+      watchEl = null;
+      scheduleSample();
+    };
+
+    const onTouchEnd = (e: TouchEvent): void => {
+      userTouching = e.touches.length > 0;
+      scheduleSample();
+    };
+
+    const bindScroller = (el: HTMLElement | null): void => {
+      if (el === scroller) return;
+      if (scroller) {
+        scroller.removeEventListener('scroll', onScrollerScroll);
+        scroller.removeEventListener('touchstart', onTouchStart);
+        scroller.removeEventListener('touchend', onTouchEnd);
+        scroller.removeEventListener('touchcancel', onTouchEnd);
+      }
+      scrollerMo?.disconnect();
+      scrollerMo = null;
+      scroller = el;
+      anchorEl = null;
+      watchFrames = 0;
+      watchEl = null;
+      if (!scroller) return;
+
+      lastScrollHeight = scroller.scrollHeight;
+      lastScrollTop = scroller.scrollTop;
+      scroller.addEventListener('scroll', onScrollerScroll, { passive: true });
+      scroller.addEventListener('touchstart', onTouchStart, { passive: true });
+      scroller.addEventListener('touchend', onTouchEnd, { passive: true });
+      scroller.addEventListener('touchcancel', onTouchEnd, { passive: true });
+      scrollerMo = new MutationObserver(() => {
+        checkForPrependJump();
+      });
+      scrollerMo.observe(scroller, { childList: true, subtree: true });
+      scheduleSample();
+    };
+
+    document.addEventListener(
+      'click',
+      (e) => {
+        const target = e.target as Element | null;
+        if (target?.closest('button, a, aside, [role="button"], [role="listitem"]')) {
+          explicitJumpUntil = Date.now() + 500;
+          watchFrames = 0;
+          watchEl = null;
+        }
+      },
+      true,
+    );
+
+    const syncScroller = () => {
+      const candidate = document.querySelector<HTMLElement>('[data-conversation-scroll]');
+      bindScroller(candidate);
+    };
+
+    syncScroller();
+    const rootMo = new MutationObserver(() => {
+      if (!scroller || !document.body.contains(scroller)) {
+        syncScroller();
+      }
+    });
+    if (document.body) {
+      rootMo.observe(document.body, { childList: true, subtree: true });
+    }
+  }
+
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       void probeHealth();
@@ -1273,6 +1521,11 @@ declare global {
 
   applyViewport();
   mountDomElements();
+  if (document.body) {
+    installIosPrependScrollGuard();
+  } else {
+    window.addEventListener('DOMContentLoaded', installIosPrependScrollGuard, { once: true });
+  }
   void probeHealth();
   setInterval(() => {
     if (document.visibilityState === 'visible') void probeHealth();
