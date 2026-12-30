@@ -362,7 +362,7 @@ function buildMirrorInjection(config: GatewayConfig): string {
     desktopViewportWidth: config.desktopViewportWidth || 1366,
     healthPath: '/__dsh_remote/health',
     logoutPath: '/__auth/logout',
-    version: '0.4.5',
+    version: '0.4.6',
   });
   return [
     `<!-- dsh-remote-mirror iOS 26/27 & Full PC Layout Layer -->`,
@@ -972,7 +972,7 @@ self.addEventListener('fetch', () => {});
 
     const password = typeof body.password === 'string' ? body.password : '';
     const totp = typeof body.totp === 'string' ? body.totp : undefined;
-    const label = typeof body.label === 'string' ? body.label.trim() : '';
+    const label = typeof body.label === 'string' ? body.label.trim().slice(0, 64) : '';
     const redirect = sanitizeRedirectPath(body.redirect);
 
     const check = this.authStore.verifyCredentials(password, totp);
@@ -1013,11 +1013,13 @@ self.addEventListener('fetch', () => {});
 
     const ua = String(req.headers['user-agent'] || 'Unknown');
 
-    // GET /__auth/pair?t=<token> (QR code one-tap pairing)
+    // GET /__auth/pair?t=<token>&label=<deviceName> (QR code one-tap pairing)
     if (req.method === 'GET') {
       const token = urlObj.searchParams.get('t') || '';
+      const rawLabel = (urlObj.searchParams.get('label') || '').trim().slice(0, 64);
       const redeemed = this.authStore.redeemPairingTicket({
         token,
+        label: rawLabel || undefined,
         userAgent: ua,
         ip: clientIp,
         ttlDays: this.config.sessionTtlDays || 30,
@@ -1059,7 +1061,7 @@ self.addEventListener('fetch', () => {});
 
     const pin = typeof body.pin === 'string' ? body.pin : undefined;
     const token = typeof body.token === 'string' ? body.token : undefined;
-    const label = typeof body.label === 'string' ? body.label.trim() : undefined;
+    const label = typeof body.label === 'string' ? body.label.trim().slice(0, 64) : undefined;
     const redirect = sanitizeRedirectPath(body.redirect);
 
     const redeemed = this.authStore.redeemPairingTicket({

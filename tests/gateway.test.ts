@@ -750,5 +750,15 @@ describe('DSH Remote Mirror single-port HTTPS + WS gateway', () => {
     expect(fetchCalls[0].init.signal).toBeInstanceOf(TopAbortSignal);
     abortListener!();
     expect((fetchCalls[0].init.signal as TopAbortSignal).aborted).toBe(true);
+
+    // 7. QR pairing GET /__auth/pair?t=...&label=... records the iOS device name on the created session
+    const qrTicket = authStore.createPairingTicket('iPhone');
+    const qrRes = await httpsRequest(
+      gwPort,
+      `/__auth/pair?t=${encodeURIComponent(qrTicket.token)}&label=${encodeURIComponent('iPhone 16 Pro Max (iOS 26)')}`,
+    );
+    expect(qrRes.status).toBe(303);
+    const sessionsAfterQr = authStore.listSessions();
+    expect(sessionsAfterQr.some((s) => s.label === 'iPhone 16 Pro Max (iOS 26)')).toBe(true);
   });
 });

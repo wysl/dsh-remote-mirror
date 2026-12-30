@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.6
+
+### ✨ 新增功能
+- **iOS 精确机型识别与自动回传设备名**：iOS 原生 App 通过 `utsname`（`hw.machine`）自动识别 iPhone 14/15/16/17 全系精确机型（如 `iPhone 16 Pro Max (iOS 26)`），首页「默认体验」新增可选的「本机设备名」自定义项；无论是密码登录、6 位配对码还是 5 分钟二维码一键配对，均会自动将设备名回传至 PC 端「已授权设备」列表，告别笼统的 `Remote Browser`。
+- **插件文档与预览图完善**：`README.md` 新增 PC 端设置面板与 iOS 端实机脱敏截图，以及完整的 TOTP 二次验证（2FA）配置与使用说明。
+
+### 🐛 问题修复
+- **根治在线热更新插件时的端口占用（`EADDRINUSE` / `未启动`）**：`RemoteMirrorGateway.stop()` 新增 `closeAllConnections()` 立即释放空闲 keep-alive 连接，并在 `start()` 前增加进程级端口接管（自动停掉残留旧实例），确保在 DSH 插件市场直接更新后端口立即可用；设置页状态卡片同时新增 `status.lastError` 红色报错提示。
+
 ## 0.4.5
 
 ### 🐛 问题修复

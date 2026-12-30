@@ -7,6 +7,7 @@ struct HomeView: View {
     @AppStorage("dsh_rm_auto_connect_last") private var autoConnectLast: Bool = false
     @AppStorage("dsh_rm_auto_collapse_input") private var autoCollapseOnInput: Bool = true
     @AppStorage("dsh_rm_handle_style") private var handleStyle: String = "edge"
+    @AppStorage("dsh_rm_device_name") private var customDeviceName: String = ""
 
     @State private var showScanner = false
     @State private var editingProfile: ServerProfile?
@@ -50,7 +51,18 @@ struct HomeView: View {
                     suggestedName: friendlyName,
                     isLocal: result.isLocalHost
                 )
-                onConnect(saved, result.rawUrl)
+                var connectUrl = result.rawUrl
+                if var comps = URLComponents(url: result.rawUrl, resolvingAgainstBaseURL: false),
+                   comps.path.hasPrefix("/__auth/pair") {
+                    var items = comps.queryItems ?? []
+                    items.removeAll { $0.name == "label" }
+                    items.append(URLQueryItem(name: "label", value: WebController.resolvedDeviceName()))
+                    comps.queryItems = items
+                    if let updated = comps.url {
+                        connectUrl = updated
+                    }
+                }
+                onConnect(saved, connectUrl)
             }
         }
         .sheet(isPresented: $showAddSheet) {
@@ -155,6 +167,12 @@ struct HomeView: View {
             }
 
             Section {
+                LabeledContent("本机设备名") {
+                    TextField(WebController.hardwareDeviceName(), text: $customDeviceName)
+                        .multilineTextAlignment(.trailing)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                }
                 Toggle("启动时自动连接上次主机", isOn: $autoConnectLast)
                 Toggle("打字时自动收起侧栏", isOn: $autoCollapseOnInput)
 

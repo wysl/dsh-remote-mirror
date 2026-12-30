@@ -82,6 +82,63 @@ final class WebController: ObservableObject {
         }
     }
 
+    static func hardwareDeviceName() -> String {
+        var sysinfo = utsname()
+        uname(&sysinfo)
+        let machine = withUnsafePointer(to: &sysinfo.machine) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 1) { String(validatingUTF8: $0) ?? "" }
+        }
+        let map: [String: String] = [
+            // iPhone 14 series
+            "iPhone14,7": "iPhone 14",
+            "iPhone14,8": "iPhone 14 Plus",
+            "iPhone15,2": "iPhone 14 Pro",
+            "iPhone15,3": "iPhone 14 Pro Max",
+            // iPhone 15 series
+            "iPhone15,4": "iPhone 15",
+            "iPhone15,5": "iPhone 15 Plus",
+            "iPhone16,1": "iPhone 15 Pro",
+            "iPhone16,2": "iPhone 15 Pro Max",
+            // iPhone 16 series
+            "iPhone17,3": "iPhone 16",
+            "iPhone17,4": "iPhone 16 Plus",
+            "iPhone17,1": "iPhone 16 Pro",
+            "iPhone17,2": "iPhone 16 Pro Max",
+            "iPhone17,5": "iPhone 16e",
+            // iPhone 17 series
+            "iPhone18,1": "iPhone 17 Pro",
+            "iPhone18,2": "iPhone 17 Pro Max",
+            "iPhone18,3": "iPhone 17",
+            "iPhone18,4": "iPhone 17 Air",
+        ]
+        if let mapped = map[machine] {
+            return mapped
+        }
+        let uiName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !uiName.isEmpty && uiName != "iPhone" && uiName != "iPad" {
+            return uiName
+        }
+        if !machine.isEmpty && machine != "arm64" && machine != "x86_64" {
+            return machine
+        }
+        return UIDevice.current.model
+    }
+
+    static func resolvedDeviceName() -> String {
+        let custom = (UserDefaults.standard.string(forKey: "dsh_rm_device_name") ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !custom.isEmpty {
+            return String(custom.prefix(64))
+        }
+        let uiName = UIDevice.current.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !uiName.isEmpty && uiName != "iPhone" && uiName != "iPad" {
+            return String(uiName.prefix(64))
+        }
+        let hw = hardwareDeviceName()
+        let majorOS = UIDevice.current.systemVersion.split(separator: ".").first.map(String.init) ?? ""
+        return majorOS.isEmpty ? hw : "\(hw) (iOS \(majorOS))"
+    }
+
     func goBack() {
         webView?.goBack()
     }
@@ -324,7 +381,9 @@ struct DesktopWebView: UIViewRepresentable {
         let initW = max(screenSizePt.width, 390)
         let initH = max(screenSizePt.height, 760)
         let tier = WebController.detectDeviceTierLabel(width: initW, height: initH)
-        let escapedTier = tier.replacingOccurrences(of: "'", with: "\\'")
+        let escapedTier = tier.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
+        let deviceName = WebController.resolvedDeviceName()
+        let escapedDeviceName = deviceName.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
 
         let bootJs = """
         window.__DSH_NATIVE_APP__ = {
@@ -335,7 +394,8 @@ struct DesktopWebView: UIViewRepresentable {
           screenWidthPt: \(Int(initW)),
           screenHeightPt: \(Int(initH)),
           deviceTier: '\(escapedTier)',
-          version: '0.4.5'
+          deviceName: '\(escapedDeviceName)',
+          version: '0.4.6'
         };
         (function () {
           if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && !CSS.__dshRmPatchedOverflowAnchor) {

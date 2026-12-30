@@ -282,13 +282,24 @@ export function renderAuthPage(opts: LoginPageOptions): string {
         }
       }
 
+      const nativeDeviceName =
+        (window.__DSH_NATIVE_APP__ && typeof window.__DSH_NATIVE_APP__.deviceName === 'string'
+          ? window.__DSH_NATIVE_APP__.deviceName.trim()
+          : '');
+      if (nativeDeviceName) {
+        const lblPwd = document.getElementById('label-pwd');
+        const lblPin = document.getElementById('label-pin');
+        if (lblPwd && !lblPwd.value) lblPwd.value = nativeDeviceName;
+        if (lblPin && !lblPin.value) lblPin.value = nativeDeviceName;
+      }
+
       formPwd?.addEventListener('submit', (e) => {
         e.preventDefault();
         const fd = new FormData(formPwd);
         postJson('/__auth/login', {
           password: String(fd.get('password') || ''),
           totp: String(fd.get('totp') || ''),
-          label: String(fd.get('label') || ''),
+          label: String(fd.get('label') || '').trim() || nativeDeviceName,
           redirect: redirectTo,
         }, formPwd.querySelector('button[type="submit"]'));
       });
@@ -298,7 +309,7 @@ export function renderAuthPage(opts: LoginPageOptions): string {
         const fd = new FormData(formPin);
         postJson('/__auth/pair', {
           pin: String(fd.get('pin') || ''),
-          label: String(fd.get('label') || ''),
+          label: String(fd.get('label') || '').trim() || nativeDeviceName,
           redirect: redirectTo,
         }, formPin.querySelector('button[type="submit"]'));
       });
