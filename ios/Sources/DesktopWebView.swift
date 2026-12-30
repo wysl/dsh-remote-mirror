@@ -244,7 +244,7 @@ struct DesktopWebView: UIViewRepresentable {
           screenWidthPt: \(Int(initW)),
           screenHeightPt: \(Int(initH)),
           deviceTier: '\(escapedTier)',
-          version: '0.4.0'
+          version: '0.4.1'
         };
         """
         let bootScript = WKUserScript(source: bootJs, injectionTime: .atDocumentStart, forMainFrameOnly: true)
@@ -265,6 +265,7 @@ struct DesktopWebView: UIViewRepresentable {
         webView.scrollView.minimumZoomScale = 0.22
         webView.scrollView.maximumZoomScale = 3.5
         webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.delegate = context.coordinator
         webView.isOpaque = true
         webView.backgroundColor = .systemBackground
         webView.scrollView.backgroundColor = .systemBackground
@@ -301,12 +302,13 @@ struct DesktopWebView: UIViewRepresentable {
     }
 
     static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        uiView.scrollView.delegate = nil
         coordinator.detachObservers()
         uiView.configuration.userContentController.removeScriptMessageHandler(forName: "dshRemote")
     }
 
     @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate, UIGestureRecognizerDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate, UIGestureRecognizerDelegate, UIScrollViewDelegate {
         private let targetHost: String?
         var allowSelfSignedForTargetHost: Bool
         private let controller: WebController
@@ -353,6 +355,15 @@ struct DesktopWebView: UIViewRepresentable {
                 rightSwipeTriggered = false
             default:
                 break
+            }
+        }
+
+        // Prevent WebKit's keyboard scroll-to-caret from pushing the fixed top header off-screen in Smart/Fit modes
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            guard controller.viewMode != "native" else { return }
+            let atBaseZoom = scrollView.zoomScale <= max(scrollView.minimumZoomScale, 0.22) + 0.03 || scrollView.zoomScale <= 1.01
+            if atBaseZoom && (scrollView.contentOffset.x != 0 || scrollView.contentOffset.y != 0) {
+                scrollView.contentOffset = .zero
             }
         }
 

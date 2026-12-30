@@ -152,13 +152,22 @@ declare global {
     meta.content = `width=${targetWidth}, initial-scale=${scale.toFixed(4)}, minimum-scale=0.22, maximum-scale=${maxScale}, user-scalable=${scalable}, viewport-fit=cover`;
   }
 
-  function lockFocusAutoZoomBriefly(): void {
-    if (zoomUnlockTimer) clearTimeout(zoomUnlockTimer);
+  function lockFocusAutoZoom(): void {
+    if (zoomUnlockTimer) {
+      clearTimeout(zoomUnlockTimer);
+      zoomUnlockTimer = null;
+    }
     writeViewportMeta(lastEffectiveWidth, lastScale, true);
+  }
+
+  function unlockFocusAutoZoomSoon(): void {
+    if (zoomUnlockTimer) clearTimeout(zoomUnlockTimer);
     zoomUnlockTimer = setTimeout(() => {
       zoomUnlockTimer = null;
-      writeViewportMeta(lastEffectiveWidth, lastScale, false);
-    }, 420);
+      if (!isEditableElement(document.activeElement)) {
+        writeViewportMeta(lastEffectiveWidth, lastScale, false);
+      }
+    }, 180);
   }
 
   function loadPrefs(): Prefs {
@@ -446,7 +455,11 @@ declare global {
       overscroll-behavior: none;
     }
     html.dsh-rm-fit-x, html.dsh-rm-fit-x body {
-      overflow-x: hidden;
+      position: fixed;
+      inset: 0;
+      width: 100%;
+      height: 100dvh;
+      overflow: hidden;
     }
     #root, #app {
       min-height: 100dvh;
@@ -994,13 +1007,25 @@ declare global {
     });
   }
 
-  // Prevent iOS WebKit auto-zoom blow-up when tapping input/textarea/contenteditable while keeping manual pinch-zoom intact
+  // Prevent iOS WebKit auto-zoom blow-up AND top-header bounce when tapping input/textarea/contenteditable
   if (isTouchDevice) {
+    const pinOuterScroll = () => {
+      if (prefs.viewMode !== 'native' && (window.scrollX !== 0 || window.scrollY !== 0)) {
+        window.scrollTo(0, 0);
+      }
+    };
+    window.addEventListener('scroll', pinOuterScroll, { passive: true });
+    if (window.visualViewport) {
+      window.visualViewport.addEventListener('scroll', pinOuterScroll);
+      window.visualViewport.addEventListener('resize', pinOuterScroll);
+    }
+
     document.addEventListener(
       'touchstart',
       (e) => {
         if (e.touches.length === 1 && isEditableElement(e.target)) {
-          lockFocusAutoZoomBriefly();
+          lockFocusAutoZoom();
+          pinOuterScroll();
         }
       },
       { capture: true, passive: true },
@@ -1011,22 +1036,14 @@ declare global {
       (e) => {
         if (isEditableElement(e.target)) {
           document.documentElement.classList.add('dsh-rm-kbd-open');
-          lockFocusAutoZoomBriefly();
+          lockFocusAutoZoom();
+          pinOuterScroll();
 
           // On portrait iPhone in Smart mode, auto-collapse sidebar when keyboard opens so chat/composer gets full width
           const { isLandscape } = computeViewportMetrics();
           if (!isLandscape && prefs.viewMode === 'smart' && prefs.autoCollapseOnInput && detectSidebarOpen()) {
             toggleDshSidebar();
           }
-
-          const targetEl = e.target;
-          setTimeout(() => {
-            try {
-              targetEl.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
-            } catch {
-              // ignore
-            }
-          }, 220);
         }
       },
       true,
@@ -1039,7 +1056,8 @@ declare global {
           setTimeout(() => {
             if (!isEditableElement(document.activeElement)) {
               document.documentElement.classList.remove('dsh-rm-kbd-open');
-              window.scrollTo(0, 0);
+              pinOuterScroll();
+              unlockFocusAutoZoomSoon();
               postToNative('keyboardDismissed');
             }
           }, 120);
@@ -1049,6 +1067,7 @@ declare global {
     );
 
     // Tap (not drag) on non-interactive message area while keyboard is open -> smoothly dismiss keyboard
+    // Exclude the ENTIRE composer box / toolbar so tapping near the input card never accidentally kills focus
     let tapStartX = 0;
     let tapStartY = 0;
     document.addEventListener(
@@ -1071,24 +1090,17 @@ declare global {
         const rawTarget = e.target;
         if (!(rawTarget instanceof Element)) return;
         if (isEditableElement(rawTarget)) return;
-        if (rawTarget.closest('button, a, input, textarea, select, [role="button"], [contenteditable], #dsh-rm-dock')) return;
+        if (
+          rawTarget.closest(
+            'button, a, input, textarea, select, form, footer, [role="button"], [role="textbox"], [contenteditable], [class*="composer" i], [class*="input" i], [class*="prompt" i], [class*="editor" i], [class*="toolbar" i], #dsh-rm-dock',
+          )
+        ) {
+          return;
+        }
         active.blur();
       },
       { passive: true },
     );
-
-    if (window.visualViewport) {
-      window.visualViewport.addEventListener('resize', () => {
-        const active = document.activeElement;
-        if (isEditableElement(active)) {
-          try {
-            active.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-          } catch {
-            // ignore
-          }
-        }
-      });
-    }
   }
 
   // Long press -> PC Right-Click emulation
