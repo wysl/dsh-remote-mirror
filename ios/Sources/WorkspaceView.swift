@@ -37,17 +37,22 @@ struct WorkspaceView: View {
 
     var body: some View {
         GeometryReader { geo in
+            let isLandscape = geo.size.width > geo.size.height
+            let deviceLabel = WebController.detectDeviceTierLabel(width: geo.size.width, height: geo.size.height)
+
             ZStack {
-                // Background matched seamlessly to DSH's active theme color (clean status bar + home indicator)
+                // Background matched seamlessly to DSH's live theme color (zero black letterbox bars!)
                 webController.statusBarColor
                     .ignoresSafeArea()
 
-                // Main full-PC WebView filling safe area cleanly
+                // Main full-PC WebView filling 100% of the safe area edge-to-edge
                 DesktopWebView(
                     entryUrl: entryUrl,
                     targetHost: profile.baseURL?.host,
                     allowSelfSignedForTargetHost: profile.allowSelfSigned,
                     initialDesktopWidth: profile.desktopWidth,
+                    initialLayoutMode: profile.layoutMode,
+                    screenSizePt: geo.size,
                     controller: webController,
                     onLogout: onExit
                 )
@@ -65,7 +70,7 @@ struct WorkspaceView: View {
                     .allowsHitTesting(false)
                 }
 
-                // Native Error Recovery Overlay (never black screen)
+                // Native Error Recovery Overlay
                 if let errorMsg = webController.errorMessage {
                     errorOverlay(message: errorMsg, hint: webController.errorHint)
                         .transition(.opacity.combined(with: .scale(scale: 0.96)))
@@ -86,7 +91,7 @@ struct WorkspaceView: View {
 
                 // Dismiss backdrop when HUD is open
                 if showHud {
-                    Color.black.opacity(0.28)
+                    Color.black.opacity(0.32)
                         .ignoresSafeArea()
                         .onTapGesture {
                             withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
@@ -98,16 +103,20 @@ struct WorkspaceView: View {
 
                 // Expanded Liquid Glass Control HUD
                 if showHud {
-                    controlHudCard
+                    controlHudCard(deviceLabel: deviceLabel, isLandscape: isLandscape)
                         .transition(.scale(scale: 0.92).combined(with: .opacity))
                         .zIndex(20)
                 }
 
-                // Edge-collapsible draggable Liquid Glass Capsule
+                // Edge-collapsible draggable Liquid Glass Capsule (auto-high-contrast on Light & Dark DSH pages)
                 edgeCapsule(in: geo.size)
                     .zIndex(15)
             }
+            .onChange(of: geo.size) { _, newSize in
+                webController.syncMetrics(width: newSize.width, height: newSize.height)
+            }
         }
+        .preferredColorScheme(webController.isDarkPage ? .dark : .light)
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = keepScreenAwake
         }
@@ -127,12 +136,13 @@ struct WorkspaceView: View {
         }
     }
 
-    // MARK: - Edge-Collapsible Floating Capsule
+    // MARK: - Edge-Collapsible Floating Capsule (Adaptive Light/Dark Contrast)
     private func edgeCapsule(in size: CGSize) -> some View {
         let safeWidth = max(size.width, 320)
-        let safeHeight = max(size.height, 480)
-        let baseX: CGFloat = capsuleOnRight ? (safeWidth - 22) : 22
-        let baseY: CGFloat = max(90, min(safeHeight - 130, safeHeight * capsuleYFraction))
+        let safeHeight = max(size.height, 360)
+        let baseX: CGFloat = capsuleOnRight ? (safeWidth - 20) : 20
+        let baseY: CGFloat = max(84, min(safeHeight - 110, safeHeight * capsuleYFraction))
+        let isDark = webController.isDarkPage
 
         return Button {
             hapticLight.impactOccurred()
@@ -144,19 +154,25 @@ struct WorkspaceView: View {
                 Circle()
                     .fill(webController.isOnline ? Color.green : Color.pink)
                     .frame(width: 7, height: 7)
-                    .shadow(color: (webController.isOnline ? Color.green : Color.pink).opacity(0.8), radius: 4)
+                    .shadow(color: (webController.isOnline ? Color.green : Color.pink).opacity(0.75), radius: 4)
                 Image(systemName: showTrackpad ? "cursorarrow.motionlines" : "slider.horizontal.3")
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .foregroundStyle(isDark ? Color.white : Color(red: 0.08, green: 0.12, blue: 0.22))
             }
-            .frame(width: 34, height: 54)
-            .background(.ultraThinMaterial, in: Capsule())
+            .frame(width: 32, height: 52)
+            .background(
+                (isDark ? Color(red: 0.09, green: 0.13, blue: 0.24).opacity(0.84) : Color.white.opacity(0.86)),
+                in: Capsule()
+            )
             .overlay(
                 Capsule()
-                    .strokeBorder(Color.white.opacity(0.28), lineWidth: 1)
+                    .strokeBorder(
+                        isDark ? Color.white.opacity(0.28) : Color.black.opacity(0.14),
+                        lineWidth: 1
+                    )
             )
-            .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
-            .opacity(showHud || isDragging ? 0.98 : 0.72)
+            .shadow(color: .black.opacity(isDark ? 0.42 : 0.16), radius: 10, y: 4)
+            .opacity(showHud || isDragging ? 0.98 : 0.82)
         }
         .buttonStyle(.plain)
         .position(x: baseX + dragOffset.width, y: baseY + dragOffset.height)
@@ -181,8 +197,10 @@ struct WorkspaceView: View {
     }
 
     // MARK: - Compact Liquid Glass Control HUD
-    private var controlHudCard: some View {
-        VStack(alignment: .leading, spacing: 14) {
+    private func controlHudCard(deviceLabel: String, isLandscape: Bool) -> some View {
+        let pct = Int((webController.currentScale * 100).rounded())
+
+        return VStack(alignment: .leading, spacing: 13) {
             // Header
             HStack(spacing: 10) {
                 Circle()
@@ -193,9 +211,9 @@ struct WorkspaceView: View {
                         .font(.headline)
                         .foregroundStyle(.white)
                         .lineLimit(1)
-                    Text(profile.displayHost)
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.65))
+                    Text("\(deviceLabel) · \(isLandscape ? "横屏" : "竖屏") \(webController.effectiveWidth)px (\(pct)%)")
+                        .font(.caption2)
+                        .foregroundStyle(.cyan.opacity(0.9))
                         .lineLimit(1)
                 }
                 Spacer()
@@ -209,55 +227,22 @@ struct WorkspaceView: View {
 
             Divider().overlay(Color.white.opacity(0.16))
 
-            // View Modes
-            VStack(alignment: .leading, spacing: 7) {
-                Text("视口缩放模式")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.7))
-                HStack(spacing: 8) {
-                    viewModeBtn("全览", mode: "fit", icon: "aspectratio")
-                    viewModeBtn("舒适", mode: "readable", icon: "textformat.size.larger")
-                    viewModeBtn("1:1 像素", mode: "native", icon: "1.square")
-                }
-            }
-
-            // Desktop Logical Width Presets
-            VStack(alignment: .leading, spacing: 7) {
-                Text("PC 逻辑宽度 (px)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.7))
-                HStack(spacing: 6) {
-                    ForEach(widthPresets, id: \.self) { w in
-                        Button {
-                            hapticLight.impactOccurred()
-                            webController.setViewportWidth(w)
-                            var updated = profile
-                            updated.desktopWidth = w
-                            onUpdateProfile(updated)
-                        } label: {
-                            Text("\(w)")
-                                .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 32)
-                                .background(
-                                    webController.viewportWidth == w ? Color.cyan.opacity(0.32) : Color.white.opacity(0.1),
-                                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                        .strokeBorder(webController.viewportWidth == w ? Color.cyan.opacity(0.8) : Color.clear, lineWidth: 1)
-                                )
-                                .foregroundStyle(.white)
-                        }
+            // Quick 1-tap Sidebar & Trackpad Row
+            HStack(spacing: 8) {
+                Button {
+                    hapticLight.impactOccurred()
+                    webController.toggleSidebar()
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                        showHud = false
                     }
+                } label: {
+                    Label("收起/展开侧栏", systemImage: "sidebar.left")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 38)
+                        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .foregroundStyle(.white)
                 }
-            }
-
-            // Precision Trackpad + Shortcuts
-            VStack(alignment: .leading, spacing: 7) {
-                Text("PC 精准操控与快捷键")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.7))
 
                 Button {
                     hapticLight.impactOccurred()
@@ -266,22 +251,76 @@ struct WorkspaceView: View {
                         showHud = false
                     }
                 } label: {
-                    HStack {
-                        Image(systemName: "cursorarrow.motionlines")
-                        Text(showTrackpad ? "关闭虚拟触控板" : "开启虚拟触控板（指针 · 悬停 · 右键 · 滚轮）")
-                            .font(.subheadline.weight(.semibold))
-                        Spacer()
-                        Image(systemName: showTrackpad ? "checkmark.circle.fill" : "chevron.right")
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(height: 40)
-                    .background(
-                        showTrackpad ? Color.cyan.opacity(0.32) : Color.white.opacity(0.14),
-                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    )
-                    .foregroundStyle(.white)
+                    Label(showTrackpad ? "关触控板" : "虚拟触控板", systemImage: "cursorarrow.motionlines")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 38)
+                        .background(
+                            showTrackpad ? Color.cyan.opacity(0.36) : Color.cyan.opacity(0.22),
+                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        )
+                        .foregroundStyle(.white)
                 }
+            }
 
+            // Adaptive iPhone 14/15/16 Layout Modes
+            VStack(alignment: .leading, spacing: 7) {
+                Text("iPhone 布局模式（零黑边满屏）")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.72))
+                HStack(spacing: 6) {
+                    viewModeBtn("智能适配", mode: "smart", icon: "sparkles")
+                    viewModeBtn("宽屏", mode: "wide", icon: "rectangle.split.2x1")
+                    viewModeBtn("完整 PC", mode: "desktop", icon: "desktopcomputer")
+                    viewModeBtn("1:1", mode: "native", icon: "1.square")
+                }
+            }
+
+            // Desktop Logical Width Presets (for desktop/native modes)
+            VStack(alignment: .leading, spacing: 7) {
+                Text("完整 PC 宽度预设 (px)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.72))
+                HStack(spacing: 6) {
+                    ForEach(widthPresets, id: \.self) { w in
+                        Button {
+                            hapticLight.impactOccurred()
+                            webController.setViewportWidth(w)
+                            var updated = profile
+                            updated.desktopWidth = w
+                            updated.layoutMode = "desktop"
+                            onUpdateProfile(updated)
+                        } label: {
+                            Text("\(w)")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 30)
+                                .background(
+                                    webController.viewMode == "desktop" && webController.viewportWidth == w
+                                        ? Color.cyan.opacity(0.34)
+                                        : Color.white.opacity(0.1),
+                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(
+                                            webController.viewMode == "desktop" && webController.viewportWidth == w
+                                                ? Color.cyan.opacity(0.85)
+                                                : Color.clear,
+                                            lineWidth: 1
+                                        )
+                                )
+                                .foregroundStyle(.white)
+                        }
+                    }
+                }
+            }
+
+            // Shortcuts
+            VStack(alignment: .leading, spacing: 7) {
+                Text("PC 快捷键")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.72))
                 HStack(spacing: 6) {
                     keyChip("Esc") { webController.sendKey("Escape") }
                     keyChip("Tab") { webController.sendKey("Tab") }
@@ -331,11 +370,11 @@ struct WorkspaceView: View {
             }
         }
         .padding(18)
-        .frame(maxWidth: 360)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .frame(maxWidth: 368)
+        .background(Color(red: 0.07, green: 0.10, blue: 0.18).opacity(0.92), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
+                .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.45), radius: 28, y: 12)
         .padding(.horizontal, 16)
@@ -360,17 +399,25 @@ struct WorkspaceView: View {
         return Button {
             hapticLight.impactOccurred()
             webController.setViewMode(mode)
+            var updated = profile
+            updated.layoutMode = mode
+            onUpdateProfile(updated)
         } label: {
-            Label(title, systemImage: icon)
-                .font(.caption.weight(.semibold))
-                .frame(maxWidth: .infinity)
-                .frame(height: 36)
-                .background(active ? Color.cyan.opacity(0.32) : Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(active ? Color.cyan.opacity(0.8) : Color.clear, lineWidth: 1)
-                )
-                .foregroundStyle(.white)
+            VStack(spacing: 3) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .semibold))
+                Text(title)
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 46)
+            .background(active ? Color.cyan.opacity(0.34) : Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(active ? Color.cyan.opacity(0.85) : Color.clear, lineWidth: 1)
+            )
+            .foregroundStyle(.white)
         }
     }
 
@@ -442,7 +489,7 @@ struct WorkspaceView: View {
         }
         .padding(22)
         .frame(maxWidth: 360)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .background(Color(red: 0.07, green: 0.10, blue: 0.18).opacity(0.94), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 26, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)

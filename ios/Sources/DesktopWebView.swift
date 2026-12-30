@@ -14,12 +14,23 @@ final class WebController: ObservableObject {
     @Published var currentUrlString = ""
     @Published var isOnline = true
     @Published var viewportWidth = 1366
-    @Published var viewMode = "fit" // "fit" | "readable" | "native"
-    @Published var statusBarColor: Color = Color(red: 0.04, green: 0.07, blue: 0.13)
+    @Published var effectiveWidth = 786
+    @Published var currentScale: Double = 0.5
+    @Published var viewMode = "smart" // "smart" | "wide" | "desktop" | "native"
+    @Published var isDarkPage = false
+    @Published var statusBarColor: Color = Color.white
 
     @Published var errorMessage: String?
     @Published var errorHint: String?
     @Published var isSslError = false
+
+    static func detectDeviceTierLabel(width: CGFloat, height: CGFloat) -> String {
+        let shortSide = min(width, height)
+        if shortSide >= 436 { return "iPhone 16 Pro Max (6.9\")" }
+        if shortSide >= 424 { return "iPhone Plus / Pro Max (6.7\")" }
+        if shortSide >= 398 { return "iPhone 16 Pro (6.3\")" }
+        return "iPhone 14/15/16 / Pro (6.1\")"
+    }
 
     func load(url: URL) {
         errorMessage = nil
@@ -49,12 +60,34 @@ final class WebController: ObservableObject {
 
     func setViewportWidth(_ width: Int) {
         viewportWidth = width
+        viewMode = "desktop"
         eval("window.__DSH_RM_API__?.setViewportWidth(\(width));")
+        resetZoomSoon()
     }
 
     func setViewMode(_ mode: String) {
         viewMode = mode
         eval("window.__DSH_RM_API__?.setViewMode('\(mode)');")
+        resetZoomSoon()
+    }
+
+    func toggleSidebar() {
+        eval("window.__DSH_RM_API__?.toggleSidebar();")
+    }
+
+    func syncMetrics(width: CGFloat, height: CGFloat) {
+        guard width > 0, height > 0 else { return }
+        eval(String(format: "window.__DSH_RM_API__?.syncMetrics(%.1f, %.1f);", Double(width), Double(height)))
+        resetZoomSoon()
+    }
+
+    private func resetZoomSoon() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            guard let sv = self?.webView?.scrollView else { return }
+            if sv.zoomScale != 1.0 && sv.minimumZoomScale > 0 {
+                sv.setZoomScale(sv.minimumZoomScale, animated: true)
+            }
+        }
     }
 
     func sendKey(_ key: String, ctrl: Bool = false, meta: Bool = false, shift: Bool = false, alt: Bool = false) {
@@ -130,6 +163,8 @@ struct DesktopWebView: UIViewRepresentable {
     let targetHost: String?
     let allowSelfSignedForTargetHost: Bool
     let initialDesktopWidth: Int
+    let initialLayoutMode: String
+    let screenSizePt: CGSize
     @ObservedObject var controller: WebController
     let onLogout: () -> Void
 
@@ -147,19 +182,29 @@ struct DesktopWebView: UIViewRepresentable {
         config.allowsInlineMediaPlayback = true
         config.allowsPictureInPictureMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
-        config.defaultWebpagePreferences.preferredContentMode = .desktop
+        // Use .mobile content mode so WKWebView honors exact tall iPhone 14/15/16/Pro/Pro Max portrait height
+        // (eliminates the 4:3 desktop letterbox black bars), while Desktop UA + custom viewport deliver full PC UI!
+        config.defaultWebpagePreferences.preferredContentMode = .mobile
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.websiteDataStore = .default()
 
         let userContent = WKUserContentController()
         userContent.add(context.coordinator, name: "dshRemote")
 
-        // Inject native app descriptor BEFORE page scripts so mirror-runtime hides duplicate web dock
+        let initW = max(screenSizePt.width, 390)
+        let initH = max(screenSizePt.height, 760)
+        let tier = WebController.detectDeviceTierLabel(width: initW, height: initH)
+        let escapedTier = tier.replacingOccurrences(of: "'", with: "\\'")
+
         let bootJs = """
         window.__DSH_NATIVE_APP__ = {
           platform: 'ios',
           desktopWidth: \(initialDesktopWidth),
-          version: '0.2.0'
+          layoutMode: '\(initialLayoutMode)',
+          screenWidthPt: \(Int(initW)),
+          screenHeightPt: \(Int(initH)),
+          deviceTier: '\(escapedTier)',
+          version: '0.2.2'
         };
         """
         let bootScript = WKUserScript(source: bootJs, injectionTime: .atDocumentStart, forMainFrameOnly: true)
@@ -173,15 +218,18 @@ struct DesktopWebView: UIViewRepresentable {
         webView.allowsBackForwardNavigationGestures = true
         webView.allowsLinkPreview = false
         webView.scrollView.bouncesZoom = true
+        webView.scrollView.bounces = false
         webView.scrollView.minimumZoomScale = 0.22
-        webView.scrollView.maximumZoomScale = 4.0
+        webView.scrollView.maximumZoomScale = 3.5
         webView.scrollView.contentInsetAdjustmentBehavior = .never
-        webView.isOpaque = false
-        webView.backgroundColor = UIColor(red: 0.04, green: 0.07, blue: 0.13, alpha: 1.0)
+        webView.isOpaque = true
+        webView.backgroundColor = .systemBackground
+        webView.scrollView.backgroundColor = .systemBackground
 
         context.coordinator.attachObservers(to: webView)
         controller.webView = webView
         controller.viewportWidth = initialDesktopWidth
+        controller.viewMode = initialLayoutMode
         controller.load(url: entryUrl)
         return webView
     }
@@ -259,8 +307,17 @@ struct DesktopWebView: UIViewRepresentable {
                 if let w = payload?["viewportWidth"] as? Int {
                     controller.viewportWidth = w
                 }
+                if let ew = payload?["effectiveWidth"] as? Int {
+                    controller.effectiveWidth = ew
+                }
+                if let sc = payload?["scale"] as? Double {
+                    controller.currentScale = sc
+                }
                 if let mode = payload?["viewMode"] as? String {
                     controller.viewMode = mode
+                }
+                if let dark = payload?["isDark"] as? Bool {
+                    controller.isDarkPage = dark
                 }
                 if let theme = payload?["themeColor"] as? String {
                     controller.applyThemeColorString(theme)
@@ -268,6 +325,9 @@ struct DesktopWebView: UIViewRepresentable {
             case "health":
                 if let online = payload?["online"] as? Bool {
                     controller.isOnline = online
+                }
+                if let dark = payload?["isDark"] as? Bool {
+                    controller.isDarkPage = dark
                 }
                 if let theme = payload?["themeColor"] as? String {
                     controller.applyThemeColorString(theme)

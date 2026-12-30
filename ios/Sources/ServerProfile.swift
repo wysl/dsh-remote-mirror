@@ -7,8 +7,45 @@ struct ServerProfile: Identifiable, Codable, Hashable {
     var urlString: String
     var allowSelfSigned: Bool
     var desktopWidth: Int = 1366
+    var layoutMode: String = "smart" // "smart" | "wide" | "desktop" | "native"
     var keepScreenAwake: Bool = true
     var lastConnectedAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, urlString, allowSelfSigned, desktopWidth, layoutMode, keepScreenAwake, lastConnectedAt
+    }
+
+    init(
+        id: UUID = UUID(),
+        name: String,
+        urlString: String,
+        allowSelfSigned: Bool,
+        desktopWidth: Int = 1366,
+        layoutMode: String = "smart",
+        keepScreenAwake: Bool = true,
+        lastConnectedAt: Date? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.urlString = urlString
+        self.allowSelfSigned = allowSelfSigned
+        self.desktopWidth = desktopWidth
+        self.layoutMode = layoutMode
+        self.keepScreenAwake = keepScreenAwake
+        self.lastConnectedAt = lastConnectedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        name = try c.decode(String.self, forKey: .name)
+        urlString = try c.decode(String.self, forKey: .urlString)
+        allowSelfSigned = try c.decodeIfPresent(Bool.self, forKey: .allowSelfSigned) ?? false
+        desktopWidth = try c.decodeIfPresent(Int.self, forKey: .desktopWidth) ?? 1366
+        layoutMode = try c.decodeIfPresent(String.self, forKey: .layoutMode) ?? "smart"
+        keepScreenAwake = try c.decodeIfPresent(Bool.self, forKey: .keepScreenAwake) ?? true
+        lastConnectedAt = try c.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
+    }
 
     var baseURL: URL? {
         URL(string: urlString)

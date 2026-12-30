@@ -1,4 +1,4 @@
-/* DSH Remote Mirror — Mobile iOS 26/27 PWA & Native iOS Bridge Runtime */
+/* DSH Remote Mirror — iPhone 14/15/16 (Standard/Pro/Pro Max) Adaptive PC Layout & Native iOS Bridge */
 export {};
 
 interface MirrorBootConfig {
@@ -11,27 +11,36 @@ interface MirrorBootConfig {
 interface NativeAppBoot {
   platform: 'ios';
   desktopWidth?: number;
+  layoutMode?: LayoutMode;
+  screenWidthPt?: number;
+  screenHeightPt?: number;
+  deviceTier?: string;
   version?: string;
 }
 
-type ViewMode = 'fit' | 'readable' | 'native';
+type LayoutMode = 'smart' | 'wide' | 'desktop' | 'native';
 
 interface DshRemoteMirrorApi {
   setViewportWidth: (width: number) => void;
-  setViewMode: (mode: ViewMode) => void;
+  setViewMode: (mode: LayoutMode) => void;
   setSafeAreaPadding: (enabled: boolean) => void;
+  toggleSidebar: () => boolean;
   sendKey: (key: string, mods?: { ctrl?: boolean; meta?: boolean; shift?: boolean; alt?: boolean }) => void;
   moveCursor: (normX: number, normY: number) => void;
   clickAt: (normX: number, normY: number, button?: 'left' | 'right' | 'double') => void;
   wheelAt: (normX: number, normY: number, deltaX: number, deltaY: number) => void;
   setCursorVisible: (visible: boolean) => void;
+  syncMetrics: (screenW: number, screenH: number) => void;
   checkHealth: () => Promise<boolean>;
   logout: () => void;
   getState: () => {
     viewportWidth: number;
-    viewMode: ViewMode;
+    viewMode: LayoutMode;
+    effectiveWidth: number;
+    scale: number;
     isNativeIos: boolean;
     themeColor: string;
+    isDark: boolean;
   };
 }
 
@@ -58,32 +67,40 @@ declare global {
     desktopViewportWidth: window.__DSH_NATIVE_APP__?.desktopWidth || 1366,
     healthPath: '/__dsh_remote/health',
     logoutPath: '/__auth/logout',
-    version: '0.2.0',
+    version: '0.2.2',
   };
 
-  const STORAGE_KEY = 'dsh_rm_prefs_v2';
+  const STORAGE_KEY = 'dsh_rm_prefs_v3';
   interface Prefs {
-    viewportWidth: number;
-    viewMode: ViewMode;
+    desktopWidth: number;
+    viewMode: LayoutMode;
     topSafePadding: boolean;
     rightClickMode: boolean;
   }
 
+  let nativeScreenW = window.__DSH_NATIVE_APP__?.screenWidthPt || 0;
+  let nativeScreenH = window.__DSH_NATIVE_APP__?.screenHeightPt || 0;
+  let lastEffectiveWidth = 800;
+  let lastScale = 0.5;
+
   function loadPrefs(): Prefs {
     try {
       const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}') as Partial<Prefs>;
-      const preferredWidth = window.__DSH_NATIVE_APP__?.desktopWidth || Number(parsed.viewportWidth) || boot.desktopViewportWidth || 1366;
+      const preferredWidth =
+        window.__DSH_NATIVE_APP__?.desktopWidth || Number(parsed.desktopWidth) || boot.desktopViewportWidth || 1366;
+      const modeCandidate = window.__DSH_NATIVE_APP__?.layoutMode || parsed.viewMode || 'smart';
+      const validMode: LayoutMode =
+        modeCandidate === 'wide' || modeCandidate === 'desktop' || modeCandidate === 'native' ? modeCandidate : 'smart';
       return {
-        viewportWidth: Math.max(960, Math.min(2560, preferredWidth)),
-        viewMode: parsed.viewMode === 'native' || parsed.viewMode === 'readable' ? parsed.viewMode : 'fit',
-        // Inside native iOS app, SwiftUI handles top/bottom safe area cleanly so full-height Electron layouts don't clip
+        desktopWidth: Math.max(760, Math.min(2560, preferredWidth)),
+        viewMode: validMode,
         topSafePadding: isNativeIos ? false : parsed.topSafePadding !== false,
         rightClickMode: false,
       };
     } catch {
       return {
-        viewportWidth: window.__DSH_NATIVE_APP__?.desktopWidth || boot.desktopViewportWidth || 1366,
-        viewMode: 'fit',
+        desktopWidth: window.__DSH_NATIVE_APP__?.desktopWidth || boot.desktopViewportWidth || 1366,
+        viewMode: 'smart',
         topSafePadding: !isNativeIos,
         rightClickMode: false,
       };
@@ -95,7 +112,7 @@ declare global {
       localStorage.setItem(
         STORAGE_KEY,
         JSON.stringify({
-          viewportWidth: p.viewportWidth,
+          desktopWidth: p.desktopWidth,
           viewMode: p.viewMode,
           topSafePadding: p.topSafePadding,
         }),
@@ -111,7 +128,6 @@ declare global {
     navigator.maxTouchPoints > 0 ||
     /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
 
-  // Register pass-through Service Worker for Safari PWA only
   if (!isNativeIos && 'serviceWorker' in navigator && window.isSecureContext) {
     navigator.serviceWorker.register('/__dsh_remote/sw.js', { scope: '/' }).catch(() => {});
   }
@@ -124,7 +140,24 @@ declare global {
     }
   }
 
-  function sampleThemeColor(): string {
+  function parseRgbLuminance(css: string): boolean {
+    const m = css.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/i);
+    if (m) {
+      const r = Number(m[1]);
+      const g = Number(m[2]);
+      const b = Number(m[3]);
+      return 0.299 * r + 0.587 * g + 0.114 * b < 135;
+    }
+    if (css.startsWith('#') && css.length === 7) {
+      const r = parseInt(css.slice(1, 3), 16);
+      const g = parseInt(css.slice(3, 5), 16);
+      const b = parseInt(css.slice(5, 7), 16);
+      return 0.299 * r + 0.587 * g + 0.114 * b < 135;
+    }
+    return false;
+  }
+
+  function sampleThemeColor(): { color: string; isDark: boolean } {
     try {
       const candidates = [
         document.querySelector('#root'),
@@ -137,13 +170,73 @@ declare global {
         if (!el) continue;
         const bg = getComputedStyle(el).backgroundColor;
         if (bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent') {
-          return bg;
+          return { color: bg, isDark: parseRgbLuminance(bg) };
         }
       }
     } catch {
       // ignore
     }
-    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? '#0b1220' : '#ffffff';
+    const dark = Boolean(window.matchMedia?.('(prefers-color-scheme: dark)').matches);
+    return { color: dark ? '#0b1220' : '#ffffff', isDark: dark };
+  }
+
+  /**
+   * Compute optimal logical PC width & scale tailored for iPhone 14 / 15 / 16 (Standard, Pro, Pro Max)
+   * across both Portrait and Landscape orientations, filling 100% height with ZERO black bars.
+   *
+   * Portrait logical point widths:
+   * - iPhone 14: 390pt -> Smart 780px (0.50x exact Retina 2:1)
+   * - iPhone 14 Pro / 15 / 15 Pro / 16: 393pt -> Smart 786px (0.50x)
+   * - iPhone 16 Pro: 402pt -> Smart 804px (0.50x)
+   * - iPhone 14 Plus / 14 Pro Max: 428pt -> Smart 856px (0.50x)
+   * - iPhone 15 Plus / 15 Pro Max / 16 Plus: 430pt -> Smart 860px (0.50x)
+   * - iPhone 16 Pro Max: 440pt -> Smart 880px (0.50x)
+   *
+   * Landscape logical point widths (844pt - 956pt):
+   * - Smart width ~ 1180px - 1340px (0.71x desktop MacBook feel)
+   */
+  function computeViewportMetrics(): {
+    targetWidth: number;
+    scale: number;
+    isLandscape: boolean;
+    screenPtW: number;
+    screenPtH: number;
+  } {
+    const rawW = nativeScreenW > 0 ? nativeScreenW : window.screen.width || 393;
+    const rawH = nativeScreenH > 0 ? nativeScreenH : window.screen.height || 852;
+    const isLandscape =
+      nativeScreenW > 0 && nativeScreenH > 0
+        ? nativeScreenW > nativeScreenH
+        : window.innerWidth > window.innerHeight || window.orientation === 90 || window.orientation === -90;
+
+    const screenPtW = isLandscape ? Math.max(rawW, rawH) : Math.min(rawW, rawH);
+    const screenPtH = isLandscape ? Math.min(rawW, rawH) : Math.max(rawW, rawH);
+
+    let targetWidth: number;
+    let scale: number;
+
+    if (prefs.viewMode === 'smart') {
+      if (isLandscape) {
+        // Landscape: generous full PC layout (~1180–1340px at crisp ~0.71x)
+        targetWidth = Math.max(1160, Math.min(1366, Math.round(screenPtW * 1.4)));
+      } else {
+        // Portrait: exact 2.0x width (0.50x scale) tailored to 14/15/16/Pro/Pro Max — legible text + full PC UI
+        targetWidth = Math.max(760, Math.min(900, Math.round(screenPtW * 2.0)));
+      }
+      scale = Math.max(0.28, Math.min(1.0, screenPtW / targetWidth));
+    } else if (prefs.viewMode === 'wide') {
+      targetWidth = isLandscape ? Math.max(1280, Math.round(screenPtW * 1.5)) : Math.max(960, Math.round(screenPtW * 2.45));
+      scale = Math.max(0.25, Math.min(1.0, screenPtW / targetWidth));
+    } else if (prefs.viewMode === 'desktop') {
+      targetWidth = Math.max(1024, Math.min(2560, prefs.desktopWidth || 1280));
+      scale = Math.max(0.24, Math.min(1.0, screenPtW / targetWidth));
+    } else {
+      // 'native' 1:1 crisp pixel view (pan horizontally/vertically across full PC canvas)
+      targetWidth = Math.max(1024, Math.min(2560, prefs.desktopWidth || 1280));
+      scale = 1.0;
+    }
+
+    return { targetWidth, scale, isLandscape, screenPtW, screenPtH };
   }
 
   function applyViewport(): void {
@@ -158,52 +251,66 @@ declare global {
       document.head.appendChild(meta);
     }
 
-    const sw = window.screen.width || 390;
-    const sh = window.screen.height || 844;
-    const isLandscape = window.innerWidth > window.innerHeight || window.orientation === 90 || window.orientation === -90;
-    const effectiveScreen = isLandscape ? Math.max(sw, sh) : Math.min(sw, sh);
-    const targetWidth = Math.max(960, Math.min(2560, prefs.viewportWidth));
-    const fitScale = Math.max(0.24, Math.min(1.0, effectiveScreen / targetWidth));
+    const { targetWidth, scale, isLandscape, screenPtH } = computeViewportMetrics();
+    lastEffectiveWidth = targetWidth;
+    lastScale = scale;
 
-    let scale = fitScale;
-    if (prefs.viewMode === 'readable') {
-      scale = Math.min(1.0, Math.max(fitScale * 1.42, 0.45));
-    } else if (prefs.viewMode === 'native') {
-      scale = 1.0;
-    }
+    // Exact height in CSS px corresponding to 100% of the iPhone viewport so Electron-style 100vh apps fill top-to-bottom
+    const targetHeightPx = Math.round(screenPtH / scale);
 
-    meta.content = `width=${targetWidth}, initial-scale=${scale.toFixed(3)}, minimum-scale=0.22, maximum-scale=4.0, user-scalable=yes, viewport-fit=cover`;
-    document.documentElement.style.setProperty('--dsh-rm-pc-width', `${targetWidth}px`);
-    document.documentElement.classList.toggle('dsh-rm-safe-top', prefs.topSafePadding);
+    meta.content = `width=${targetWidth}, initial-scale=${scale.toFixed(4)}, minimum-scale=0.22, maximum-scale=3.5, user-scalable=yes, viewport-fit=cover`;
 
+    const root = document.documentElement;
+    root.style.setProperty('--dsh-rm-pc-width', `${targetWidth}px`);
+    root.style.setProperty('--dsh-rm-full-height', `${targetHeightPx}px`);
+    root.classList.toggle('dsh-rm-safe-top', prefs.topSafePadding);
+    root.classList.toggle('dsh-rm-portrait-smart', !isLandscape && prefs.viewMode === 'smart');
+
+    const theme = sampleThemeColor();
     postToNative('state', {
-      viewportWidth: targetWidth,
+      viewportWidth: prefs.desktopWidth,
+      effectiveWidth: targetWidth,
+      scale: Number(scale.toFixed(3)),
       viewMode: prefs.viewMode,
-      themeColor: sampleThemeColor(),
+      themeColor: theme.color,
+      isDark: theme.isDark,
     });
   }
 
-  // Inject base styles + virtual trackpad cursor style (used by native iOS trackpad)
+  // Non-destructive layout polish CSS: preserves 100% of PC layout & all plugins, eliminates black bars & improves touch comfort
   const styleEl = document.createElement('style');
   styleEl.id = 'dsh-rm-styles';
   styleEl.textContent = `
-    html {
+    html, body {
+      margin: 0;
+      width: 100%;
+      min-height: 100dvh !important;
+      height: 100dvh;
       -webkit-text-size-adjust: 100%;
-      min-height: 100%;
+      overscroll-behavior: none;
     }
-    body {
-      min-height: 100%;
+    #root, #app {
+      min-height: 100dvh;
     }
     html.dsh-rm-safe-top body {
       padding-top: env(safe-area-inset-top, 0px);
       padding-bottom: env(safe-area-inset-bottom, 0px);
     }
+    /* In Portrait Smart mode on iPhone 14/15/16/Pro/Pro Max, tighten oversized sidebar slightly so chat/workspace has more room */
+    html.dsh-rm-portrait-smart aside,
+    html.dsh-rm-portrait-smart [class*="sidebar" i] {
+      max-width: 224px;
+    }
+    /* Crisp touch scrolling inside internal DSH panes */
+    * {
+      -webkit-overflow-scrolling: touch;
+    }
     #dsh-rm-cursor {
       position: fixed;
       left: 50%;
       top: 50%;
-      width: 24px;
-      height: 24px;
+      width: 26px;
+      height: 26px;
       pointer-events: none;
       z-index: 2147483647;
       display: none;
@@ -212,7 +319,7 @@ declare global {
       transition: transform 0.05s ease-out;
     }
     #dsh-rm-cursor.visible { display: block; }
-    #dsh-rm-cursor.clicking { transform: translate(-2px, -2px) scale(0.84); }
+    #dsh-rm-cursor.clicking { transform: translate(-2px, -2px) scale(0.82); }
     #dsh-rm-dock {
       position: fixed;
       right: 16px;
@@ -230,7 +337,7 @@ declare global {
       padding: 8px 14px;
       border-radius: 999px;
       border: 1px solid rgba(255, 255, 255, 0.24);
-      background: rgba(15, 23, 42, 0.72);
+      background: rgba(15, 23, 42, 0.78);
       color: #f8fafc;
       font-size: 13px;
       font-weight: 600;
@@ -255,11 +362,11 @@ declare global {
       position: absolute;
       right: 0;
       bottom: 48px;
-      width: 310px;
+      width: 320px;
       padding: 14px;
       border-radius: 20px;
       border: 1px solid rgba(255, 255, 255, 0.22);
-      background: rgba(15, 23, 42, 0.88);
+      background: rgba(15, 23, 42, 0.9);
       color: #f1f5f9;
       backdrop-filter: blur(26px) saturate(160%);
       -webkit-backdrop-filter: blur(26px) saturate(160%);
@@ -305,7 +412,7 @@ declare global {
   // Virtual cursor SVG element (driven by native iOS trackpad)
   const cursorEl = document.createElement('div');
   cursorEl.id = 'dsh-rm-cursor';
-  cursorEl.innerHTML = `<svg viewBox="0 0 24 24" width="24" height="24" fill="none">
+  cursorEl.innerHTML = `<svg viewBox="0 0 24 24" width="26" height="26" fill="none">
     <path d="M4 2.5L19.5 12.2L12.6 13.7L9.5 20.5L4 2.5Z" fill="#ffffff" stroke="#0f172a" stroke-width="1.8" stroke-linejoin="round"/>
   </svg>`;
 
@@ -444,37 +551,72 @@ declare global {
     active.dispatchEvent(new KeyboardEvent('keyup', init));
   }
 
-  // Only mount the Web Floating Dock when running in Safari/PWA (native iOS app has its own Liquid Glass capsule!)
+  /**
+   * Toggle DSH's own native PC sidebar collapse/expand button so portrait iPhone users
+   * can enjoy 100% width chat/code view and pop the sidebar back in 1 tap.
+   */
+  function toggleDshSidebar(): boolean {
+    const selectors = [
+      'button[aria-label*="侧边栏"]',
+      'button[title*="侧边栏"]',
+      'button[aria-label*="sidebar" i]',
+      'button[title*="sidebar" i]',
+      'aside header button',
+      'aside button:first-of-type',
+    ];
+    for (const sel of selectors) {
+      const btn = document.querySelector<HTMLButtonElement>(sel);
+      if (btn && btn.offsetParent !== null) {
+        btn.click();
+        return true;
+      }
+    }
+    // Fallback: look for the small toggle button in the top-left header region (x < 300, y < 70)
+    const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('button'));
+    for (const btn of buttons) {
+      if (btn.closest('#dsh-rm-dock')) continue;
+      const rect = btn.getBoundingClientRect();
+      if (rect.width >= 18 && rect.width <= 44 && rect.height >= 18 && rect.height <= 44 && rect.top < 70 && rect.left < 300) {
+        const text = (btn.textContent || '').trim();
+        if (text === '') {
+          btn.click();
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // Only mount Web Floating Dock in Safari/PWA (native iOS app has its own Liquid Glass capsule)
   let dock: HTMLDivElement | null = null;
   if (!isNativeIos) {
     dock = document.createElement('div');
     dock.id = 'dsh-rm-dock';
     dock.innerHTML = `
       <div id="dsh-rm-panel" role="dialog" aria-label="DSH Remote Controls">
-        <div class="dsh-rm-title">PC 桌面视口宽度</div>
+        <div class="dsh-rm-title">iPhone 14/15/16 布局模式</div>
+        <div class="dsh-rm-row">
+          <button class="dsh-rm-btn" data-mode="smart">智能适配</button>
+          <button class="dsh-rm-btn" data-mode="wide">宽屏</button>
+          <button class="dsh-rm-btn" data-mode="desktop">完整 PC</button>
+          <button class="dsh-rm-btn" data-mode="native">1:1</button>
+        </div>
+        <div class="dsh-rm-title">PC 桌面宽度 (完整 PC 模式)</div>
         <div class="dsh-rm-row" data-group="width">
           <button class="dsh-rm-btn" data-w="1180">1180</button>
           <button class="dsh-rm-btn" data-w="1280">1280</button>
           <button class="dsh-rm-btn" data-w="1366">1366</button>
           <button class="dsh-rm-btn" data-w="1440">1440</button>
         </div>
-        <div class="dsh-rm-title">缩放与 iOS 26/27 适配</div>
+        <div class="dsh-rm-title">快捷操控</div>
         <div class="dsh-rm-row">
-          <button class="dsh-rm-btn" data-mode="fit">全览</button>
-          <button class="dsh-rm-btn" data-mode="readable">舒适</button>
-          <button class="dsh-rm-btn" data-mode="native">1:1</button>
-          <button class="dsh-rm-btn" id="dsh-rm-safe">留白</button>
-        </div>
-        <div class="dsh-rm-title">触控模拟 PC 鼠标与快捷键</div>
-        <div class="dsh-rm-row">
+          <button class="dsh-rm-btn" id="dsh-rm-sidebar">收起/展开侧栏</button>
           <button class="dsh-rm-btn" id="dsh-rm-rclick">单点=右键</button>
-          <button class="dsh-rm-btn" data-key="Escape">Esc</button>
-          <button class="dsh-rm-btn" data-key="Tab">Tab</button>
-          <button class="dsh-rm-btn" data-key="Enter">Enter</button>
+          <button class="dsh-rm-btn" id="dsh-rm-safe">安全留白</button>
         </div>
         <div class="dsh-rm-row" style="margin-bottom:0">
-          <button class="dsh-rm-btn" id="dsh-rm-reload">重新连接</button>
-          <button class="dsh-rm-btn danger" id="dsh-rm-logout">退出登录</button>
+          <button class="dsh-rm-btn" id="dsh-rm-reload">刷新</button>
+          <button class="dsh-rm-btn danger" id="dsh-rm-logout">退出</button>
         </div>
       </div>
       <button id="dsh-rm-pill" type="button">
@@ -487,7 +629,7 @@ declare global {
   function syncWebDockState(): void {
     if (!dock) return;
     dock.querySelectorAll<HTMLButtonElement>('[data-w]').forEach((btn) => {
-      btn.classList.toggle('active', Number(btn.dataset.w) === prefs.viewportWidth);
+      btn.classList.toggle('active', Number(btn.dataset.w) === prefs.desktopWidth);
     });
     dock.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.mode === prefs.viewMode);
@@ -508,20 +650,26 @@ declare global {
       document.body.appendChild(dock);
       syncWebDockState();
     }
+    const theme = sampleThemeColor();
     postToNative('ready', {
       title: document.title,
-      themeColor: sampleThemeColor(),
-      viewportWidth: prefs.viewportWidth,
+      themeColor: theme.color,
+      isDark: theme.isDark,
+      viewportWidth: prefs.desktopWidth,
+      effectiveWidth: lastEffectiveWidth,
       viewMode: prefs.viewMode,
     });
-    // Re-sample theme color after SPA finishes hydrating light/dark styles
+    // Re-sample once React SPA finishes hydrating light/dark styles
     setTimeout(() => {
+      const hydrated = sampleThemeColor();
       postToNative('state', {
-        viewportWidth: prefs.viewportWidth,
+        viewportWidth: prefs.desktopWidth,
+        effectiveWidth: lastEffectiveWidth,
         viewMode: prefs.viewMode,
-        themeColor: sampleThemeColor(),
+        themeColor: hydrated.color,
+        isDark: hydrated.isDark,
       });
-    }, 800);
+    }, 700);
   }
 
   if (dock && window.visualViewport) {
@@ -546,7 +694,8 @@ declare global {
       }
       const wBtn = target.closest<HTMLButtonElement>('[data-w]');
       if (wBtn) {
-        prefs.viewportWidth = Number(wBtn.dataset.w) || 1366;
+        prefs.desktopWidth = Number(wBtn.dataset.w) || 1366;
+        prefs.viewMode = 'desktop';
         savePrefs(prefs);
         applyViewport();
         syncWebDockState();
@@ -555,12 +704,16 @@ declare global {
       const mBtn = target.closest<HTMLButtonElement>('[data-mode]');
       if (mBtn) {
         const m = mBtn.dataset.mode;
-        if (m === 'fit' || m === 'readable' || m === 'native') {
+        if (m === 'smart' || m === 'wide' || m === 'desktop' || m === 'native') {
           prefs.viewMode = m;
           savePrefs(prefs);
           applyViewport();
           syncWebDockState();
         }
+        return;
+      }
+      if (target.closest('#dsh-rm-sidebar')) {
+        toggleDshSidebar();
         return;
       }
       if (target.closest('#dsh-rm-safe')) {
@@ -573,11 +726,6 @@ declare global {
       if (target.closest('#dsh-rm-rclick')) {
         prefs.rightClickMode = !prefs.rightClickMode;
         syncWebDockState();
-        return;
-      }
-      const keyBtn = target.closest<HTMLButtonElement>('[data-key]');
-      if (keyBtn) {
-        dispatchKey(keyBtn.dataset.key || '');
         return;
       }
       if (target.closest('#dsh-rm-reload')) {
@@ -677,7 +825,8 @@ declare global {
       const data = (await res.json()) as { ok?: boolean; upstreamReady?: boolean };
       const online = Boolean(res.ok && data.ok && data.upstreamReady);
       dot?.classList.toggle('offline', !online);
-      postToNative('health', { online, themeColor: sampleThemeColor() });
+      const theme = sampleThemeColor();
+      postToNative('health', { online, themeColor: theme.color, isDark: theme.isDark });
       return online;
     } catch {
       dot?.classList.add('offline');
@@ -689,12 +838,13 @@ declare global {
   // Expose structured API for Native iOS SwiftUI Capsule + Virtual Trackpad
   window.__DSH_RM_API__ = {
     setViewportWidth(width: number) {
-      prefs.viewportWidth = Math.max(960, Math.min(2560, Math.round(width)));
+      prefs.desktopWidth = Math.max(760, Math.min(2560, Math.round(width)));
+      prefs.viewMode = 'desktop';
       savePrefs(prefs);
       applyViewport();
       syncWebDockState();
     },
-    setViewMode(mode: ViewMode) {
+    setViewMode(mode: LayoutMode) {
       prefs.viewMode = mode;
       savePrefs(prefs);
       applyViewport();
@@ -706,6 +856,7 @@ declare global {
       applyViewport();
       syncWebDockState();
     },
+    toggleSidebar: toggleDshSidebar,
     sendKey: dispatchKey,
     moveCursor(normX: number, normY: number) {
       const { x, y } = normToClient(normX, normY);
@@ -720,14 +871,25 @@ declare global {
         dispatchPointerMove(x, y);
       }
     },
+    syncMetrics(screenW: number, screenH: number) {
+      if (screenW > 0 && screenH > 0) {
+        nativeScreenW = screenW;
+        nativeScreenH = screenH;
+        applyViewport();
+      }
+    },
     checkHealth: probeHealth,
     logout: doLogout,
     getState() {
+      const theme = sampleThemeColor();
       return {
-        viewportWidth: prefs.viewportWidth,
+        viewportWidth: prefs.desktopWidth,
         viewMode: prefs.viewMode,
+        effectiveWidth: lastEffectiveWidth,
+        scale: lastScale,
         isNativeIos,
-        themeColor: sampleThemeColor(),
+        themeColor: theme.color,
+        isDark: theme.isDark,
       };
     },
   };
@@ -742,7 +904,7 @@ declare global {
     void probeHealth();
   });
   window.addEventListener('orientationchange', () => {
-    setTimeout(applyViewport, 140);
+    setTimeout(applyViewport, 160);
   });
 
   applyViewport();

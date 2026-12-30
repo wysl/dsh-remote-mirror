@@ -260,7 +260,7 @@ struct HomeView: View {
                     )
                     tagPill(
                         icon: "display",
-                        text: "\(profile.desktopWidth)px PC",
+                        text: profile.layoutMode == "smart" ? "智能适配" : "\(profile.desktopWidth)px PC",
                         tint: .indigo
                     )
                     Spacer()
@@ -341,6 +341,7 @@ struct ServerEditorSheet: View {
     @State private var name: String
     @State private var urlString: String
     @State private var allowSelfSigned: Bool
+    @State private var layoutMode: String
     @State private var desktopWidth: Int
     @State private var keepScreenAwake: Bool
     @State private var probeResult: HostReachability?
@@ -353,6 +354,7 @@ struct ServerEditorSheet: View {
         _name = State(initialValue: existing?.name ?? "")
         _urlString = State(initialValue: existing?.urlString ?? "")
         _allowSelfSigned = State(initialValue: existing?.allowSelfSigned ?? false)
+        _layoutMode = State(initialValue: existing?.layoutMode ?? "smart")
         _desktopWidth = State(initialValue: existing?.desktopWidth ?? 1366)
         _keepScreenAwake = State(initialValue: existing?.keepScreenAwake ?? true)
     }
@@ -375,13 +377,22 @@ struct ServerEditorSheet: View {
                     Text("自有域名正式 HTTPS 证书请保持关闭；仅在通过局域网 IP + 插件内置自签证书直连时开启。")
                 }
 
-                Section("PC 桌面逻辑宽度") {
-                    Picker("默认宽度", selection: $desktopWidth) {
-                        ForEach(widthChoices, id: \.self) { w in
-                            Text("\(w) px").tag(w)
-                        }
+                Section("iPhone 14 / 15 / 16 布局模式") {
+                    Picker("默认布局", selection: $layoutMode) {
+                        Text("智能适配").tag("smart")
+                        Text("宽屏").tag("wide")
+                        Text("完整 PC").tag("desktop")
                     }
                     .pickerStyle(.segmented)
+
+                    if layoutMode == "desktop" {
+                        Picker("完整 PC 宽度", selection: $desktopWidth) {
+                            ForEach(widthChoices, id: \.self) { w in
+                                Text("\(w) px").tag(w)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
                 }
 
                 Section {
@@ -430,6 +441,7 @@ struct ServerEditorSheet: View {
                             urlString: normalized,
                             allowSelfSigned: allowSelfSigned,
                             desktopWidth: desktopWidth,
+                            layoutMode: layoutMode,
                             keepScreenAwake: keepScreenAwake,
                             lastConnectedAt: existing?.lastConnectedAt
                         )

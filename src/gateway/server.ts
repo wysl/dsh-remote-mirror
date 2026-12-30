@@ -132,9 +132,9 @@ function buildMirrorInjection(config: GatewayConfig): string {
 }
 
 export function injectMirrorIntoHtml(html: string, config: GatewayConfig): string {
-  // Replace any existing viewport meta so mobile doesn't collapse PC layout into narrow mobile breakpoints
-  const desktopWidth = Math.max(960, Math.min(2560, Number(config.desktopViewportWidth) || 1366));
-  const viewportTag = `<meta name="viewport" content="width=${desktopWidth}, initial-scale=0.35, minimum-scale=0.2, maximum-scale=3.0, user-scalable=yes, viewport-fit=cover" id="dsh-rm-viewport" />`;
+  // Initial clean full-height mobile-friendly PC viewport; mirror-runtime.js refines exact iPhone 14/15/16/Pro/Pro Max scale immediately
+  const desktopWidth = Math.max(760, Math.min(2560, Number(config.desktopViewportWidth) || 1366));
+  const viewportTag = `<meta name="viewport" content="width=${desktopWidth}, initial-scale=0.5, minimum-scale=0.22, maximum-scale=3.5, user-scalable=yes, viewport-fit=cover" id="dsh-rm-viewport" />`;
   let out = html.replace(/<meta\s+[^>]*name=["']viewport["'][^>]*>/gi, '');
   const injection = `${viewportTag}\n${buildMirrorInjection(config)}`;
   if (/<head[^>]*>/i.test(out)) {
