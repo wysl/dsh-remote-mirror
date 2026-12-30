@@ -85,27 +85,44 @@ declare global {
 
   let nativeScreenW = window.__DSH_NATIVE_APP__?.screenWidthPt || 0;
   let nativeScreenH = window.__DSH_NATIVE_APP__?.screenHeightPt || 0;
-  let lastEffectiveWidth = 960;
-  let lastScale = 0.44;
+  let lastEffectiveWidth = 740;
+  let lastScale = 0.58;
   let lastSidebarOpen: boolean | null = null;
+  let activeDrawerEl: HTMLElement | null = null;
+  let drawerSyncRaf = 0;
   let zoomUnlockTimer: ReturnType<typeof setTimeout> | null = null;
 
-  function detectSidebarOpen(): boolean {
-    if (!document.body) return true;
-    const vw = window.innerWidth || 960;
+  function findExpandedSidebarElement(): HTMLElement | null {
+    if (!document.body) return null;
+    if (activeDrawerEl && document.body.contains(activeDrawerEl)) {
+      const style = getComputedStyle(activeDrawerEl);
+      const rect = activeDrawerEl.getBoundingClientRect();
+      if (style.display !== 'none' && style.visibility !== 'hidden' && Number(style.opacity) > 0 && rect.width >= 160 && rect.height > window.innerHeight * 0.45) {
+        return activeDrawerEl;
+      }
+      activeDrawerEl.removeAttribute('data-dsh-rm-drawer');
+      activeDrawerEl = null;
+    }
+
+    const vw = window.innerWidth || 740;
     const vh = window.innerHeight || 800;
     const candidates = document.querySelectorAll('aside, [class*="sidebar" i], nav');
     for (const el of candidates) {
       if (!(el instanceof HTMLElement)) continue;
-      if (el.closest('#dsh-rm-dock')) continue;
+      if (el.closest('#dsh-rm-dock') || el.id === 'dsh-rm-backdrop') continue;
       const style = getComputedStyle(el);
       if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) continue;
       const rect = el.getBoundingClientRect();
-      if (rect.height > vh * 0.4 && rect.left < 80 && rect.right > 130 && rect.width >= 150 && rect.width < vw * 0.55) {
-        return true;
+      // Only match a genuinely expanded sidebar (>= 170px), NOT the 44px compact icon rail
+      if (rect.height > vh * 0.45 && rect.left < 60 && rect.right > 165 && rect.width >= 170 && rect.width <= Math.max(420, vw * 0.6)) {
+        return el;
       }
     }
-    return false;
+    return null;
+  }
+
+  function detectSidebarOpen(): boolean {
+    return findExpandedSidebarElement() !== null;
   }
 
   function isEditableElement(el: EventTarget | null): el is HTMLElement {
@@ -283,18 +300,13 @@ declare global {
     let targetWidth: number;
     let scale: number;
 
-    const sidebarOpen = detectSidebarOpen();
-    lastSidebarOpen = sidebarOpen;
-
     if (prefs.viewMode === 'smart') {
       if (isLandscape) {
-        // Landscape: generous full PC layout (~1180–1340px at crisp ~0.71x)
+        // Landscape: full side-by-side PC layout (~1180–1340px at crisp ~0.71x)
         targetWidth = Math.max(1160, Math.min(1366, Math.round(screenPtW * 1.4)));
-      } else if (sidebarOpen) {
-        // Portrait + Sidebar Open: >= 960px (Standard/Pro) or 1024px (Plus/Pro Max) for true side-by-side PC layout
-        targetWidth = screenPtW >= 420 ? 1024 : 960;
       } else {
-        // Portrait + Sidebar Collapsed: comfortable enlarged reading & typing width (+38% larger text, full PC toolbar!)
+        // Portrait: ALWAYS stay locked at comfortable reading width (700px Standard/Pro, 740px Plus/Pro Max)
+        // ZERO zoom jump when opening/closing sidebar — expanded sidebar glides smoothly as a native left drawer!
         targetWidth = screenPtW >= 420 ? 740 : 700;
       }
       scale = Math.max(0.28, Math.min(1.0, screenPtW / targetWidth));
@@ -329,9 +341,12 @@ declare global {
     root.classList.toggle('dsh-rm-safe-top', prefs.topSafePadding);
     root.classList.toggle('dsh-rm-fit-x', prefs.viewMode !== 'native');
     root.classList.toggle('dsh-rm-ios-touch', isTouchDevice);
+    root.classList.toggle('dsh-rm-portrait-drawer-mode', !isLandscape && prefs.viewMode === 'smart');
     if (prefs.viewMode !== 'native' && window.scrollX !== 0) {
       window.scrollTo(0, window.scrollY);
     }
+
+    syncSidebarDrawer();
 
     const theme = sampleThemeColor();
     postToNative('state', {
@@ -345,20 +360,76 @@ declare global {
     });
   }
 
-  function scheduleSidebarRecheck(): void {
-    const check = () => {
-      const nowOpen = detectSidebarOpen();
-      if (lastSidebarOpen !== null && nowOpen !== lastSidebarOpen) {
-        lastSidebarOpen = nowOpen;
-        if (prefs.viewMode === 'smart') {
-          applyViewport();
-        } else {
-          postToNative('sidebarChanged', { sidebarOpen: nowOpen });
-        }
+  // Translucent backdrop behind floating drawer sidebar in Portrait Smart mode
+  const drawerBackdrop = document.createElement('div');
+  drawerBackdrop.id = 'dsh-rm-backdrop';
+  drawerBackdrop.addEventListener('click', () => {
+    toggleDshSidebar();
+  });
+  let backdropSwipeStartX = 0;
+  drawerBackdrop.addEventListener(
+    'touchstart',
+    (e) => {
+      if (e.touches.length === 1) backdropSwipeStartX = e.touches[0].clientX;
+    },
+    { passive: true },
+  );
+  drawerBackdrop.addEventListener(
+    'touchend',
+    (e) => {
+      const t = e.changedTouches[0];
+      if (t && t.clientX - backdropSwipeStartX < -36) {
+        toggleDshSidebar();
       }
-    };
-    setTimeout(check, 120);
-    setTimeout(check, 360);
+    },
+    { passive: true },
+  );
+
+  function syncSidebarDrawer(): void {
+    const { isLandscape } = computeViewportMetrics();
+    const useDrawer = !isLandscape && prefs.viewMode === 'smart';
+    const sidebarEl = findExpandedSidebarElement();
+    const nowOpen = sidebarEl !== null;
+
+    if (useDrawer && sidebarEl) {
+      if (activeDrawerEl && activeDrawerEl !== sidebarEl) {
+        activeDrawerEl.removeAttribute('data-dsh-rm-drawer');
+      }
+      if (!sidebarEl.hasAttribute('data-dsh-rm-drawer')) {
+        const bg = getComputedStyle(sidebarEl).backgroundColor;
+        const theme = sampleThemeColor();
+        const resolvedBg =
+          bg && bg !== 'rgba(0, 0, 0, 0)' && bg !== 'transparent'
+            ? bg
+            : theme.isDark
+              ? '#111827'
+              : '#f8fafc';
+        document.documentElement.style.setProperty('--dsh-rm-drawer-bg', resolvedBg);
+        sidebarEl.setAttribute('data-dsh-rm-drawer', '1');
+      }
+      activeDrawerEl = sidebarEl;
+      drawerBackdrop.classList.add('open');
+    } else {
+      if (activeDrawerEl) {
+        activeDrawerEl.removeAttribute('data-dsh-rm-drawer');
+        activeDrawerEl = null;
+      }
+      drawerBackdrop.classList.remove('open');
+    }
+
+    if (lastSidebarOpen !== nowOpen) {
+      lastSidebarOpen = nowOpen;
+      postToNative('sidebarChanged', { sidebarOpen: nowOpen });
+    }
+  }
+
+  function scheduleSidebarRecheck(): void {
+    if (drawerSyncRaf) cancelAnimationFrame(drawerSyncRaf);
+    drawerSyncRaf = requestAnimationFrame(() => {
+      drawerSyncRaf = 0;
+      syncSidebarDrawer();
+    });
+    setTimeout(syncSidebarDrawer, 140);
   }
 
   // Non-destructive layout polish CSS: preserves 100% of PC layout & all plugins, eliminates black bars & improves touch comfort
@@ -416,6 +487,34 @@ declare global {
     }
     html.dsh-rm-kbd-open main {
       padding-bottom: 10px;
+    }
+    /* Portrait Smart Mode: Expanded sidebar glides smoothly as a native left drawer without squishing chat or jumping zoom */
+    #dsh-rm-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.22);
+      z-index: 2147483638;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+    }
+    #dsh-rm-backdrop.open {
+      opacity: 1;
+      pointer-events: auto;
+    }
+    html.dsh-rm-portrait-drawer-mode [data-dsh-rm-drawer="1"] {
+      position: fixed !important;
+      top: 0 !important;
+      left: 0 !important;
+      bottom: 0 !important;
+      width: 280px !important;
+      min-width: 260px !important;
+      max-width: 78vw !important;
+      height: 100dvh !important;
+      z-index: 2147483639 !important;
+      background: var(--dsh-rm-drawer-bg, #f8fafc) !important;
+      box-shadow: 12px 0 36px rgba(0, 0, 0, 0.18) !important;
+      transform: none !important;
     }
     /* Composer bottom bar: allow clean wrapping & prevent model pill from crushing Send button */
     html.dsh-rm-ios-touch [class*="composer" i] footer,
@@ -778,6 +877,9 @@ declare global {
       window.addEventListener('DOMContentLoaded', mountDomElements, { once: true });
       return;
     }
+    if (!document.getElementById('dsh-rm-backdrop')) {
+      document.body.appendChild(drawerBackdrop);
+    }
     if (!document.getElementById('dsh-rm-cursor')) {
       document.body.appendChild(cursorEl);
     }
@@ -785,6 +887,7 @@ declare global {
       document.body.appendChild(dock);
       syncWebDockState();
     }
+    syncSidebarDrawer();
     const theme = sampleThemeColor();
     postToNative('ready', {
       title: document.title,
@@ -793,12 +896,28 @@ declare global {
       viewportWidth: prefs.desktopWidth,
       effectiveWidth: lastEffectiveWidth,
       viewMode: prefs.viewMode,
+      sidebarOpen: Boolean(lastSidebarOpen),
     });
     // Re-sample once React SPA finishes hydrating light/dark styles & sidebar state
     setTimeout(() => {
       applyViewport();
     }, 700);
-    // Watch clicks anywhere in DSH (e.g. user tapping DSH's own sidebar button or picking a chat)
+    // Instant DOM observer so drawer engages on the very first frame DSH opens/closes sidebar (0ms lag, no squish)
+    if (typeof MutationObserver !== 'undefined') {
+      const mo = new MutationObserver(() => {
+        if (drawerSyncRaf) return;
+        drawerSyncRaf = requestAnimationFrame(() => {
+          drawerSyncRaf = 0;
+          syncSidebarDrawer();
+        });
+      });
+      mo.observe(document.body, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['class', 'style', 'data-state', 'aria-expanded'],
+      });
+    }
     document.addEventListener('click', () => scheduleSidebarRecheck(), true);
   }
 

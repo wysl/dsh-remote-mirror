@@ -65,8 +65,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Install XcodeGen (Prebuilt Universal Binary)
+        run: |
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip
+          unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen
+          XCG_BIN=$(find /tmp/xcodegen -type f -name xcodegen | head -n 1)
+          chmod +x "$XCG_BIN"
+          sudo install -m 755 "$XCG_BIN" /usr/local/bin/xcodegen
+          xcodegen --version
 
       - name: Generate Xcode Project
         working-directory: ios

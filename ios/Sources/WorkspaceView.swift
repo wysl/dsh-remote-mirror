@@ -310,7 +310,7 @@ struct WorkspaceView: View {
                 } header: {
                     Text("视图比例")
                 } footer: {
-                    Text("\(deviceLabel) · \(isLandscape ? "横屏" : "竖屏") \(webController.effectiveWidth)px (\(pct)%) · 侧栏\(webController.sidebarOpen ? "已展开" : "已收起，阅读字号已自动放大")。左边缘右滑开关侧栏，右边缘左滑呼出本面板。")
+                    Text("\(deviceLabel) · \(isLandscape ? "横屏双栏" : "竖屏抽屉") \(webController.effectiveWidth)px (\(pct)%)。左边缘右滑呼出侧栏，右边缘左滑呼出本面板。")
                 }
 
                 // Control Handle & Display Settings

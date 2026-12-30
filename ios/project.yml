@@ -23,8 +23,8 @@ targets:
       properties:
         CFBundleDevelopmentRegion: zh_CN
         CFBundleDisplayName: DSH Remote
-        CFBundleShortVersionString: "0.3.1"
-        CFBundleVersion: "9"
+        CFBundleShortVersionString: "0.3.2"
+        CFBundleVersion: "10"
         LSRequiresIPhoneOS: true
         NSCameraUsageDescription: "用于扫描 PC 端 DeepSeek Harness 生成的配对二维码，快速绑定并登录主机。"
         NSLocalNetworkUsageDescription: "用于通过局域网 IP 连接您电脑上的 DeepSeek Harness 单端口远程网关。"
@@ -46,8 +46,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.wysl.dsh-remote-mirror
         PRODUCT_NAME: DSH Remote
-        MARKETING_VERSION: "0.3.1"
-        CURRENT_PROJECT_VERSION: "9"
+        MARKETING_VERSION: "0.3.2"
+        CURRENT_PROJECT_VERSION: "10"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         CODE_SIGN_STYLE: Automatic
