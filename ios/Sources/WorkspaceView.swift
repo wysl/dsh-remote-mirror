@@ -13,9 +13,11 @@ struct WorkspaceView: View {
     @State private var showTrackpad = false
     @State private var keepScreenAwake: Bool
 
-    // Edge-docked draggable floating capsule position
-    @State private var capsuleOnRight = true
-    @State private var capsuleYFraction: CGFloat = 0.62
+    // Freely placeable & persisted mini control handle (defaults to top-right edge, out of composer/sidebar way)
+    @AppStorage("dsh_rm_handle_x") private var handleXFraction: Double = 0.96
+    @AppStorage("dsh_rm_handle_y") private var handleYFraction: Double = 0.08
+    @AppStorage("dsh_rm_handle_stealth") private var stealthHandle: Bool = false
+
     @State private var dragOffset: CGSize = .zero
     @State private var isDragging = false
 
@@ -41,11 +43,11 @@ struct WorkspaceView: View {
             let deviceLabel = WebController.detectDeviceTierLabel(width: geo.size.width, height: geo.size.height)
 
             ZStack {
-                // Background matched seamlessly to DSH's live theme color (zero black letterbox bars!)
+                // Background matched seamlessly to DSH's live theme color
                 webController.statusBarColor
                     .ignoresSafeArea()
 
-                // Main full-PC WebView filling 100% of the safe area edge-to-edge
+                // Main full-PC WebView filling safe area cleanly & shrinking automatically above keyboard
                 DesktopWebView(
                     entryUrl: entryUrl,
                     targetHost: profile.baseURL?.host,
@@ -56,7 +58,6 @@ struct WorkspaceView: View {
                     controller: webController,
                     onLogout: onExit
                 )
-                .ignoresSafeArea(.container, edges: [.bottom])
 
                 // Top hairline loading progress bar
                 if webController.isLoading && webController.estimatedProgress < 0.98 {
@@ -108,8 +109,8 @@ struct WorkspaceView: View {
                         .zIndex(20)
                 }
 
-                // Edge-collapsible draggable Liquid Glass Capsule (auto-high-contrast on Light & Dark DSH pages)
-                edgeCapsule(in: geo.size)
+                // Ultra-compact freely placeable mini control handle (snaps cleanly to any edge/corner)
+                miniHandle(in: geo.size)
                     .zIndex(15)
             }
             .onChange(of: geo.size) { _, newSize in
@@ -136,58 +137,90 @@ struct WorkspaceView: View {
         }
     }
 
-    // MARK: - Edge-Collapsible Floating Capsule (Adaptive Light/Dark Contrast)
-    private func edgeCapsule(in size: CGSize) -> some View {
-        let safeWidth = max(size.width, 320)
-        let safeHeight = max(size.height, 360)
-        let baseX: CGFloat = capsuleOnRight ? (safeWidth - 20) : 20
-        let baseY: CGFloat = max(84, min(safeHeight - 110, safeHeight * capsuleYFraction))
+    // MARK: - Ultra-Compact Freely-Placeable Mini Handle
+    private func miniHandle(in size: CGSize) -> some View {
+        let safeW = max(size.width, 320)
+        let safeH = max(size.height, 320)
+        let marginX: CGFloat = stealthHandle ? 6 : 16
+        let marginY: CGFloat = 18
+
+        let clampedX = max(marginX, min(safeW - marginX, safeW * CGFloat(handleXFraction)))
+        let clampedY = max(marginY, min(safeH - marginY, safeH * CGFloat(handleYFraction)))
         let isDark = webController.isDarkPage
 
         return Button {
             hapticLight.impactOccurred()
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
                 showHud.toggle()
             }
         } label: {
-            VStack(spacing: 5) {
-                Circle()
-                    .fill(webController.isOnline ? Color.green : Color.pink)
-                    .frame(width: 7, height: 7)
-                    .shadow(color: (webController.isOnline ? Color.green : Color.pink).opacity(0.75), radius: 4)
-                Image(systemName: showTrackpad ? "cursorarrow.motionlines" : "slider.horizontal.3")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(isDark ? Color.white : Color(red: 0.08, green: 0.12, blue: 0.22))
-            }
-            .frame(width: 32, height: 52)
-            .background(
-                (isDark ? Color(red: 0.09, green: 0.13, blue: 0.24).opacity(0.84) : Color.white.opacity(0.86)),
-                in: Capsule()
-            )
-            .overlay(
+            if stealthHandle {
+                // Ultra-thin edge grip bar (virtually zero visual footprint)
                 Capsule()
-                    .strokeBorder(
-                        isDark ? Color.white.opacity(0.28) : Color.black.opacity(0.14),
-                        lineWidth: 1
-                    )
-            )
-            .shadow(color: .black.opacity(isDark ? 0.42 : 0.16), radius: 10, y: 4)
-            .opacity(showHud || isDragging ? 0.98 : 0.82)
+                    .fill(isDark ? Color.white.opacity(0.45) : Color.black.opacity(0.28))
+                    .frame(width: 6, height: 34)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
+            } else {
+                // Compact 26x26 translucent dot button
+                ZStack {
+                    Circle()
+                        .fill(isDark ? Color(red: 0.09, green: 0.13, blue: 0.24).opacity(0.78) : Color.white.opacity(0.84))
+                        .frame(width: 26, height: 26)
+                        .overlay(
+                            Circle()
+                                .strokeBorder(isDark ? Color.white.opacity(0.28) : Color.black.opacity(0.16), lineWidth: 0.8)
+                        )
+                        .shadow(color: .black.opacity(isDark ? 0.35 : 0.14), radius: 5, y: 2)
+
+                    Image(systemName: showTrackpad ? "cursorarrow.motionlines" : "ellipsis")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(isDark ? Color.white : Color(red: 0.1, green: 0.14, blue: 0.24))
+
+                    // Tiny status indicator dot on corner
+                    Circle()
+                        .fill(webController.isOnline ? Color.green : Color.pink)
+                        .frame(width: 5.5, height: 5.5)
+                        .offset(x: 9, y: -9)
+                }
+                .opacity(showHud || isDragging ? 0.98 : 0.62)
+            }
         }
         .buttonStyle(.plain)
-        .position(x: baseX + dragOffset.width, y: baseY + dragOffset.height)
+        .position(x: clampedX + dragOffset.width, y: clampedY + dragOffset.height)
         .gesture(
-            DragGesture(minimumDistance: 6)
+            DragGesture(minimumDistance: 5)
                 .onChanged { value in
                     isDragging = true
                     dragOffset = value.translation
                 }
                 .onEnded { value in
-                    let finalX = baseX + value.translation.width
-                    let finalY = baseY + value.translation.height
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
-                        capsuleOnRight = finalX >= safeWidth / 2
-                        capsuleYFraction = max(0.16, min(0.82, finalY / safeHeight))
+                    let finalX = max(marginX, min(safeW - marginX, clampedX + value.translation.width))
+                    let finalY = max(marginY, min(safeH - marginY, clampedY + value.translation.height))
+
+                    // Snap cleanly to the nearest of the 4 edges (left / right / top / bottom)
+                    let distLeft = finalX
+                    let distRight = safeW - finalX
+                    let distTop = finalY
+                    let distBottom = safeH - finalY
+                    let minEdge = min(distLeft, distRight, distTop, distBottom)
+
+                    var snappedX = finalX
+                    var snappedY = finalY
+                    if minEdge == distLeft {
+                        snappedX = marginX
+                    } else if minEdge == distRight {
+                        snappedX = safeW - marginX
+                    } else if minEdge == distTop {
+                        snappedY = marginY
+                    } else {
+                        snappedY = safeH - marginY
+                    }
+
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                        handleXFraction = Double(snappedX / safeW)
+                        handleYFraction = Double(snappedY / safeH)
                         dragOffset = .zero
                         isDragging = false
                     }
@@ -200,7 +233,7 @@ struct WorkspaceView: View {
     private func controlHudCard(deviceLabel: String, isLandscape: Bool) -> some View {
         let pct = Int((webController.currentScale * 100).rounded())
 
-        return VStack(alignment: .leading, spacing: 13) {
+        return VStack(alignment: .leading, spacing: 12) {
             // Header
             HStack(spacing: 10) {
                 Circle()
@@ -239,8 +272,8 @@ struct WorkspaceView: View {
                     Label("收起/展开侧栏", systemImage: "sidebar.left")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
-                        .frame(height: 38)
-                        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .frame(height: 36)
+                        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                         .foregroundStyle(.white)
                 }
 
@@ -254,70 +287,57 @@ struct WorkspaceView: View {
                     Label(showTrackpad ? "关触控板" : "虚拟触控板", systemImage: "cursorarrow.motionlines")
                         .font(.caption.weight(.semibold))
                         .frame(maxWidth: .infinity)
-                        .frame(height: 38)
+                        .frame(height: 36)
                         .background(
                             showTrackpad ? Color.cyan.opacity(0.36) : Color.cyan.opacity(0.22),
-                            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            in: RoundedRectangle(cornerRadius: 11, style: .continuous)
                         )
                         .foregroundStyle(.white)
                 }
             }
 
             // Adaptive iPhone 14/15/16 Layout Modes
-            VStack(alignment: .leading, spacing: 7) {
-                Text("iPhone 布局模式（零黑边满屏）")
+            VStack(alignment: .leading, spacing: 6) {
+                Text("iPhone 布局模式")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.72))
                 HStack(spacing: 6) {
-                    viewModeBtn("智能适配", mode: "smart", icon: "sparkles")
+                    viewModeBtn("智能并排", mode: "smart", icon: "sparkles")
                     viewModeBtn("宽屏", mode: "wide", icon: "rectangle.split.2x1")
                     viewModeBtn("完整 PC", mode: "desktop", icon: "desktopcomputer")
                     viewModeBtn("1:1", mode: "native", icon: "1.square")
                 }
             }
 
-            // Desktop Logical Width Presets (for desktop/native modes)
-            VStack(alignment: .leading, spacing: 7) {
-                Text("完整 PC 宽度预设 (px)")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.72))
+            // Control button placement presets + stealth mode
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("控制钮位置（也可直接拖到四边任意处）")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.72))
+                    Spacer()
+                }
                 HStack(spacing: 6) {
-                    ForEach(widthPresets, id: \.self) { w in
-                        Button {
-                            hapticLight.impactOccurred()
-                            webController.setViewportWidth(w)
-                            var updated = profile
-                            updated.desktopWidth = w
-                            updated.layoutMode = "desktop"
-                            onUpdateProfile(updated)
-                        } label: {
-                            Text("\(w)")
-                                .font(.caption.weight(.semibold))
-                                .frame(maxWidth: .infinity)
-                                .frame(height: 30)
-                                .background(
-                                    webController.viewMode == "desktop" && webController.viewportWidth == w
-                                        ? Color.cyan.opacity(0.34)
-                                        : Color.white.opacity(0.1),
-                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                        .strokeBorder(
-                                            webController.viewMode == "desktop" && webController.viewportWidth == w
-                                                ? Color.cyan.opacity(0.85)
-                                                : Color.clear,
-                                            lineWidth: 1
-                                        )
-                                )
-                                .foregroundStyle(.white)
-                        }
+                    posPresetBtn("左上", x: 0.04, y: 0.06)
+                    posPresetBtn("右上", x: 0.96, y: 0.06)
+                    posPresetBtn("左下", x: 0.04, y: 0.94)
+                    posPresetBtn("右下", x: 0.96, y: 0.94)
+                    Button {
+                        hapticLight.impactOccurred()
+                        stealthHandle.toggle()
+                    } label: {
+                        Text(stealthHandle ? "圆点" : "极简条")
+                            .font(.caption2.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 30)
+                            .background(stealthHandle ? Color.cyan.opacity(0.34) : Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .foregroundStyle(.white)
                     }
                 }
             }
 
             // Shortcuts
-            VStack(alignment: .leading, spacing: 7) {
+            VStack(alignment: .leading, spacing: 6) {
                 Text("PC 快捷键")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.white.opacity(0.72))
@@ -371,13 +391,30 @@ struct WorkspaceView: View {
         }
         .padding(18)
         .frame(maxWidth: 368)
-        .background(Color(red: 0.07, green: 0.10, blue: 0.18).opacity(0.92), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+        .background(Color(red: 0.07, green: 0.10, blue: 0.18).opacity(0.93), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 26, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.45), radius: 28, y: 12)
         .padding(.horizontal, 16)
+    }
+
+    private func posPresetBtn(_ title: String, x: Double, y: Double) -> some View {
+        Button {
+            hapticLight.impactOccurred()
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                handleXFraction = x
+                handleYFraction = y
+            }
+        } label: {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .frame(maxWidth: .infinity)
+                .frame(height: 30)
+                .background(Color.white.opacity(0.11), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .foregroundStyle(.white)
+        }
     }
 
     private func hudIconBtn(_ icon: String, disabled: Bool, action: @escaping () -> Void) -> some View {
@@ -411,7 +448,7 @@ struct WorkspaceView: View {
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 46)
+            .frame(height: 44)
             .background(active ? Color.cyan.opacity(0.34) : Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)

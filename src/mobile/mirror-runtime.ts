@@ -257,12 +257,13 @@ declare global {
         // Landscape: generous full PC layout (~1180–1340px at crisp ~0.71x)
         targetWidth = Math.max(1160, Math.min(1366, Math.round(screenPtW * 1.4)));
       } else {
-        // Portrait: exact 2.0x width (0.50x scale) tailored to 14/15/16/Pro/Pro Max — legible text + full PC UI
-        targetWidth = Math.max(760, Math.min(900, Math.round(screenPtW * 2.0)));
+        // Portrait: keep >= 960px (Standard/Pro) or 1024px (Plus/Pro Max) so DSH stays in true side-by-side PC mode
+        // (prevents mobile overlay drawer from covering chat content or clipping the left edge of the sidebar!)
+        targetWidth = screenPtW >= 420 ? 1024 : 960;
       }
       scale = Math.max(0.28, Math.min(1.0, screenPtW / targetWidth));
     } else if (prefs.viewMode === 'wide') {
-      targetWidth = isLandscape ? Math.max(1280, Math.round(screenPtW * 1.5)) : Math.max(960, Math.round(screenPtW * 2.45));
+      targetWidth = isLandscape ? Math.max(1280, Math.round(screenPtW * 1.5)) : Math.max(1120, Math.round(screenPtW * 2.7));
       scale = Math.max(0.25, Math.min(1.0, screenPtW / targetWidth));
     } else if (prefs.viewMode === 'desktop') {
       targetWidth = Math.max(1024, Math.min(2560, prefs.desktopWidth || 1280));
@@ -290,7 +291,10 @@ declare global {
     root.style.setProperty('--dsh-rm-pc-width', `${targetWidth}px`);
     root.style.setProperty('--dsh-rm-full-height', `${targetHeightPx}px`);
     root.classList.toggle('dsh-rm-safe-top', prefs.topSafePadding);
-    root.classList.toggle('dsh-rm-portrait-smart', !isLandscape && prefs.viewMode === 'smart');
+    root.classList.toggle('dsh-rm-fit-x', prefs.viewMode !== 'native');
+    if (prefs.viewMode !== 'native' && window.scrollX !== 0) {
+      window.scrollTo(0, window.scrollY);
+    }
 
     const theme = sampleThemeColor();
     postToNative('state', {
@@ -309,23 +313,23 @@ declare global {
   styleEl.textContent = `
     html, body {
       margin: 0;
+      padding: 0;
       width: 100%;
       min-height: 100dvh !important;
       height: 100dvh;
       -webkit-text-size-adjust: 100%;
       overscroll-behavior: none;
     }
+    html.dsh-rm-fit-x, html.dsh-rm-fit-x body {
+      overflow-x: hidden;
+    }
     #root, #app {
       min-height: 100dvh;
+      width: 100%;
     }
     html.dsh-rm-safe-top body {
       padding-top: env(safe-area-inset-top, 0px);
       padding-bottom: env(safe-area-inset-bottom, 0px);
-    }
-    /* In Portrait Smart mode on iPhone 14/15/16/Pro/Pro Max, tighten oversized sidebar slightly so chat/workspace has more room */
-    html.dsh-rm-portrait-smart aside,
-    html.dsh-rm-portrait-smart [class*="sidebar" i] {
-      max-width: 224px;
     }
     /* Crisp touch scrolling inside internal DSH panes */
     * {
@@ -594,6 +598,7 @@ declare global {
       const btn = document.querySelector<HTMLButtonElement>(sel);
       if (btn && btn.offsetParent !== null) {
         btn.click();
+        setTimeout(() => window.scrollTo(0, window.scrollY), 60);
         return true;
       }
     }
@@ -791,11 +796,11 @@ declare global {
           const targetEl = e.target;
           setTimeout(() => {
             try {
-              targetEl.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+              targetEl.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'smooth' });
             } catch {
               // ignore
             }
-          }, 260);
+          }, 220);
         }
       },
       true,
