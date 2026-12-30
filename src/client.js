@@ -217,6 +217,9 @@ window.__ModuleLoader__.load({
                 'div',
                 { style: { fontSize: 13.5, lineHeight: 1.7 } },
                 h('div', null, `监听状态：${status.running ? '运行中' : '未启动'} (${status.protocol.toUpperCase()} :${status.port})`),
+                status.lastError
+                  ? h('div', { style: { color: '#ef4444', fontWeight: 600 } }, `启动错误：${status.lastError}`)
+                  : null,
                 h('div', null, `认证初始化：${status.configured ? '已配置' : '未配置（外部访问已锁定）'}`),
                 h('div', null, `DSH 上游连接：${status.upstreamReady ? status.upstreamOrigin : '等待就绪'}`),
                 h('div', null, `访问地址：${(status.publicUrls || []).join('  |  ') || '暂无'}`),

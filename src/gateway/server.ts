@@ -391,6 +391,16 @@ export function injectMirrorIntoHtml(html: string, config: GatewayConfig): strin
   return out;
 }
 
+const ACTIVE_GATEWAYS_KEY = '__DSH_RM_ACTIVE_GATEWAYS__';
+
+function getActiveGatewaysMap(): Map<number, { stop(): Promise<void> }> {
+  const g = globalThis as Record<string, unknown>;
+  if (!(g[ACTIVE_GATEWAYS_KEY] instanceof Map)) {
+    g[ACTIVE_GATEWAYS_KEY] = new Map<number, { stop(): Promise<void> }>();
+  }
+  return g[ACTIVE_GATEWAYS_KEY] as Map<number, { stop(): Promise<void> }>;
+}
+
 export class RemoteMirrorGateway {
   private server: http.Server | https.Server | null = null;
   private wss: WebSocketServer | null = null;
@@ -476,6 +486,20 @@ export class RemoteMirrorGateway {
     if (this.server) await this.stop();
     this.lastError = null;
 
+    // On DSH plugin hot-reload (e.g. npm upgrade without full app restart), cleanly stop
+    // any previous instance still holding the same port in this Node process before binding.
+    if (this.config.port > 0) {
+      const activeMap = getActiveGatewaysMap();
+      const prev = activeMap.get(this.config.port);
+      if (prev && prev !== this) {
+        try {
+          await prev.stop();
+        } catch {
+          // ignore cleanup error from previous instance
+        }
+      }
+    }
+
     try {
       this.tlsCreds = resolveTlsCredentials(this.config);
     } catch (err) {
@@ -523,20 +547,29 @@ export class RemoteMirrorGateway {
       });
     });
 
-    await new Promise<void>((resolveStart, rejectStart) => {
-      const srv = this.server!;
-      srv.once('error', (err) => {
-        this.lastError = err.message;
-        rejectStart(err);
+    try {
+      await new Promise<void>((resolveStart, rejectStart) => {
+        const srv = this.server!;
+        srv.once('error', (err) => {
+          this.lastError = err.message;
+          rejectStart(err);
+        });
+        srv.listen(this.config.port, this.config.bindHost, () => {
+          const addr = srv.address();
+          if (addr && typeof addr === 'object') {
+            this.actualPort = addr.port;
+          }
+          resolveStart();
+        });
       });
-      srv.listen(this.config.port, this.config.bindHost, () => {
-        const addr = srv.address();
-        if (addr && typeof addr === 'object') {
-          this.actualPort = addr.port;
-        }
-        resolveStart();
-      });
-    });
+    } catch (err) {
+      await this.stop();
+      throw err;
+    }
+
+    if (this.actualPort > 0) {
+      getActiveGatewaysMap().set(this.actualPort, this);
+    }
 
     this.logger?.info?.(
       `[dsh-remote-mirror] Listening on ${this.getProtocol()}://${this.config.bindHost}:${this.actualPort} (single-port gateway)`,
@@ -544,6 +577,10 @@ export class RemoteMirrorGateway {
   }
 
   async stop(): Promise<void> {
+    const activeMap = getActiveGatewaysMap();
+    if (this.actualPort > 0 && activeMap.get(this.actualPort) === this) {
+      activeMap.delete(this.actualPort);
+    }
     const wss = this.wss;
     const srv = this.server;
     const httpAgent = this.httpAgent;
@@ -552,6 +589,7 @@ export class RemoteMirrorGateway {
     this.server = null;
     this.httpAgent = null;
     this.httpsAgent = null;
+    this.actualPort = 0;
 
     httpAgent?.destroy();
     httpsAgent?.destroy();
@@ -568,7 +606,25 @@ export class RemoteMirrorGateway {
     }
 
     if (srv) {
-      await new Promise<void>((r) => srv.close(() => r()));
+      await new Promise<void>((r) => {
+        const closePromise = new Promise<void>((resolveClose) => {
+          try {
+            srv.close(() => resolveClose());
+          } catch {
+            resolveClose();
+          }
+        });
+        // Immediately drop idle keep-alive sockets so hot-reload never hits EADDRINUSE
+        const closable = srv as unknown as { closeAllConnections?: () => void };
+        if (typeof closable.closeAllConnections === 'function') {
+          try {
+            closable.closeAllConnections();
+          } catch {
+            // ignore
+          }
+        }
+        void closePromise.then(() => r());
+      });
     }
   }
 
