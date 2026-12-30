@@ -9,49 +9,32 @@ struct HomeView: View {
     @State private var showAddSheet = false
 
     var body: some View {
-        ZStack {
-            // Deep Liquid Glass backdrop
-            LinearGradient(
-                colors: [
-                    Color(red: 0.04, green: 0.07, blue: 0.16),
-                    Color(red: 0.05, green: 0.11, blue: 0.25),
-                    Color(red: 0.03, green: 0.05, blue: 0.11),
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .ignoresSafeArea()
-
-            // Subtle ambient glow blobs
-            Circle()
-                .fill(Color.cyan.opacity(0.18))
-                .frame(width: 280, height: 280)
-                .blur(radius: 75)
-                .offset(x: -110, y: -260)
-                .allowsHitTesting(false)
-
-            Circle()
-                .fill(Color.indigo.opacity(0.22))
-                .frame(width: 300, height: 300)
-                .blur(radius: 85)
-                .offset(x: 130, y: 260)
-                .allowsHitTesting(false)
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    heroHeader
-                    quickActionsRow
-                    hostsSection
+        NavigationStack {
+            Group {
+                if store.profiles.isEmpty {
+                    emptyStateView
+                } else {
+                    hostListView
                 }
-                .padding(.horizontal, 18)
-                .padding(.top, 16)
-                .padding(.bottom, 32)
             }
-            .refreshable {
-                store.pingAll()
+            .navigationTitle("DSH Remote")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        showScanner = true
+                    } label: {
+                        Label("扫码配对", systemImage: "qrcode.viewfinder")
+                    }
+
+                    Button {
+                        showAddSheet = true
+                    } label: {
+                        Label("添加主机", systemImage: "plus")
+                    }
+                }
             }
         }
-        .preferredColorScheme(.dark)
         .onAppear {
             store.pingAll()
         }
@@ -79,256 +62,224 @@ struct HomeView: View {
         }
     }
 
-    private var heroHeader: some View {
-        HStack(spacing: 14) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color(red: 0.06, green: 0.14, blue: 0.34), Color(red: 0.12, green: 0.25, blue: 0.65)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .frame(width: 58, height: 58)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .strokeBorder(Color.cyan.opacity(0.45), lineWidth: 1)
-                    )
-                Image(systemName: "laptopcomputer.and.iphone")
-                    .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(LinearGradient(colors: [.cyan, .white], startPoint: .top, endPoint: .bottom))
-            }
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("DSH Remote Mirror")
-                    .font(.title2.bold())
-                    .foregroundStyle(.white)
-                Text("单端口完整 PC 桌面 · iOS 26 / 27")
-                    .font(.footnote)
-                    .foregroundStyle(.white.opacity(0.68))
-            }
-            Spacer()
-        }
-        .padding(.top, 8)
-    }
-
-    private var quickActionsRow: some View {
-        HStack(spacing: 12) {
-            Button {
-                showScanner = true
-            } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: "qrcode.viewfinder")
-                        .font(.system(size: 18, weight: .semibold))
-                    Text("扫码一键配对")
-                        .font(.subheadline.weight(.bold))
+    private var emptyStateView: some View {
+        ContentUnavailableView {
+            Label("连接你的 PC 端 DSH", systemImage: "laptopcomputer.and.iphone")
+        } description: {
+            Text("在 PC 端 DeepSeek Harness 打开「插件 → 远程桌面镜像」生成配对二维码，扫码即可直连完整 PC 桌面。")
+        } actions: {
+            VStack(spacing: 12) {
+                Button {
+                    showScanner = true
+                } label: {
+                    Label("扫码一键配对", systemImage: "qrcode.viewfinder")
+                        .frame(minWidth: 200, minHeight: 34)
                 }
-                .frame(maxWidth: .infinity)
-                .frame(height: 52)
-                .background(
-                    LinearGradient(colors: [.cyan, Color(red: 0.42, green: 0.45, blue: 0.98)], startPoint: .leading, endPoint: .trailing),
-                    in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                )
-                .foregroundStyle(Color(red: 0.02, green: 0.05, blue: 0.12))
-                .shadow(color: .cyan.opacity(0.32), radius: 14, y: 6)
-            }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
 
-            Button {
-                showAddSheet = true
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "plus")
-                        .font(.system(size: 16, weight: .bold))
-                    Text("手动添加")
-                        .font(.subheadline.weight(.semibold))
+                Button {
+                    showAddSheet = true
+                } label: {
+                    Text("手动添加主机")
+                        .frame(minWidth: 200, minHeight: 30)
                 }
-                .frame(width: 118, height: 52)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
-                )
-                .foregroundStyle(.white)
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
             }
+            .padding(.top, 8)
         }
     }
 
-    private var hostsSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("我的 PC 主机")
-                    .font(.headline)
-                    .foregroundStyle(.white.opacity(0.92))
-                Spacer()
-                if !store.profiles.isEmpty {
-                    Button {
-                        store.pingAll()
-                    } label: {
-                        Label("测速刷新", systemImage: "arrow.clockwise")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.cyan)
+    private var hostListView: some View {
+        List {
+            Section {
+                Button {
+                    showScanner = true
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(.title3)
+                            .foregroundStyle(.tint)
+                            .frame(width: 28)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("扫码一键配对")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text("扫描 PC 端 5 分钟配对二维码直达桌面")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(.tertiary)
                     }
+                    .padding(.vertical, 4)
                 }
+                .buttonStyle(.plain)
             }
 
-            if store.profiles.isEmpty {
-                emptyStateCard
-            } else {
+            Section {
                 ForEach(store.profiles) { profile in
-                    hostCard(profile)
+                    hostRow(profile)
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                withAnimation { store.delete(profile) }
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                            Button {
+                                editingProfile = profile
+                            } label: {
+                                Label("编辑", systemImage: "pencil")
+                            }
+                            .tint(.orange)
+                        }
+                        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                            Button {
+                                Task { await store.ping(profile) }
+                            } label: {
+                                Label("测速", systemImage: "wave.3.right")
+                            }
+                            .tint(.blue)
+                        }
+                        .contextMenu {
+                            Button {
+                                guard let url = profile.baseURL else { return }
+                                store.markConnected(profile)
+                                onConnect(profile, url)
+                            } label: {
+                                Label("立即连接", systemImage: "play.fill")
+                            }
+                            Button {
+                                Task { await store.ping(profile) }
+                            } label: {
+                                Label("测试连通性", systemImage: "wave.3.right")
+                            }
+                            Button {
+                                editingProfile = profile
+                            } label: {
+                                Label("编辑主机", systemImage: "pencil")
+                            }
+                            Divider()
+                            Button(role: .destructive) {
+                                withAnimation { store.delete(profile) }
+                            } label: {
+                                Label("删除主机", systemImage: "trash")
+                            }
+                        }
                 }
+            } header: {
+                Text("我的 PC 主机")
+            } footer: {
+                Text("下拉刷新可实时检测各主机端口连通性与延迟，左滑可编辑或删除。")
             }
         }
-    }
-
-    private var emptyStateCard: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "macwindow.badge.plus")
-                .font(.system(size: 34))
-                .foregroundStyle(.cyan.opacity(0.85))
-            Text("还没有已保存的 PC 主机")
-                .font(.headline)
-                .foregroundStyle(.white)
-            Text("在 PC 端 DeepSeek Harness 打开「插件 → 远程桌面镜像」，点击生成配对二维码后用上方「扫码一键配对」即可秒连。")
-                .font(.footnote)
-                .foregroundStyle(.white.opacity(0.68))
-                .multilineTextAlignment(.center)
-                .lineSpacing(3)
+        .listStyle(.insetGrouped)
+        .refreshable {
+            store.pingAll()
         }
-        .padding(24)
-        .frame(maxWidth: .infinity)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
-        )
     }
 
-    private func hostCard(_ profile: ServerProfile) -> some View {
+    private func hostRow(_ profile: ServerProfile) -> some View {
         let status = store.reachability[profile.id] ?? .unknown
         return Button {
             guard let url = profile.baseURL else { return }
             store.markConnected(profile)
             onConnect(profile, url)
         } label: {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(alignment: .center, spacing: 10) {
-                    statusBadge(status)
+            HStack(spacing: 12) {
+                statusIndicator(status)
 
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(profile.name)
-                            .font(.headline)
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                        Text(profile.displayHost)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.white.opacity(0.68))
-                            .lineLimit(1)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(profile.name)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+
+                    Text(profile.displayHost)
+                        .font(.footnote.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    HStack(spacing: 8) {
+                        Label(
+                            profile.allowSelfSigned ? "自签 HTTPS" : (profile.isHttps ? "HTTPS" : "HTTP"),
+                            systemImage: profile.isHttps ? "lock.fill" : "exclamationmark.triangle.fill"
+                        )
+                        Text("·")
+                        Text(layoutModeTitle(profile.layoutMode, width: profile.desktopWidth))
                     }
-
-                    Spacer()
-
-                    Menu {
-                        Button {
-                            Task { await store.ping(profile) }
-                        } label: {
-                            Label("测试连通性", systemImage: "wave.3.right")
-                        }
-                        Button {
-                            editingProfile = profile
-                        } label: {
-                            Label("编辑主机", systemImage: "pencil")
-                        }
-                        Button(role: .destructive) {
-                            withAnimation { store.delete(profile) }
-                        } label: {
-                            Label("删除主机", systemImage: "trash")
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle.fill")
-                            .font(.system(size: 22))
-                            .foregroundStyle(.white.opacity(0.55))
-                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
 
-                HStack(spacing: 8) {
-                    tagPill(
-                        icon: profile.isHttps ? "lock.shield.fill" : "exclamationmark.shield",
-                        text: profile.allowSelfSigned ? "自签 HTTPS" : (profile.isHttps ? "HTTPS 加密" : "HTTP"),
-                        tint: profile.isHttps ? .cyan : .orange
-                    )
-                    tagPill(
-                        icon: "display",
-                        text: profile.layoutMode == "smart" ? "智能适配" : "\(profile.desktopWidth)px PC",
-                        tint: .indigo
-                    )
-                    Spacer()
-                    statusLabel(status)
+                Spacer(minLength: 8)
+
+                VStack(alignment: .trailing, spacing: 4) {
+                    statusText(status)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
                 }
             }
-            .padding(16)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
-            )
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
 
+    private func layoutModeTitle(_ mode: String, width: Int) -> String {
+        switch mode {
+        case "smart": return "智能并排"
+        case "wide": return "宽屏"
+        case "native": return "1:1 像素"
+        default: return "\(width)px PC"
+        }
+    }
+
     @ViewBuilder
-    private func statusBadge(_ status: HostReachability) -> some View {
+    private func statusIndicator(_ status: HostReachability) -> some View {
         switch status {
         case .online:
             Circle()
                 .fill(Color.green)
-                .frame(width: 11, height: 11)
-                .shadow(color: .green.opacity(0.8), radius: 5)
+                .frame(width: 10, height: 10)
         case .checking:
             ProgressView()
-                .scaleEffect(0.75)
+                .controlSize(.small)
                 .frame(width: 14, height: 14)
         case .offline:
             Circle()
-                .fill(Color.pink)
-                .frame(width: 11, height: 11)
+                .fill(Color.red)
+                .frame(width: 10, height: 10)
         case .unknown:
             Circle()
-                .fill(Color.gray.opacity(0.6))
-                .frame(width: 11, height: 11)
+                .fill(Color.secondary.opacity(0.45))
+                .frame(width: 10, height: 10)
         }
     }
 
     @ViewBuilder
-    private func statusLabel(_ status: HostReachability) -> some View {
+    private func statusText(_ status: HostReachability) -> some View {
         switch status {
         case .online(let ms):
-            Text("在线 · \(ms) ms")
-                .font(.caption2.weight(.semibold))
+            Text("\(ms) ms")
+                .font(.caption.monospacedDigit().weight(.medium))
                 .foregroundStyle(.green)
         case .checking:
-            Text("检测中…")
-                .font(.caption2)
-                .foregroundStyle(.white.opacity(0.6))
+            Text("检测中")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         case .offline(let reason):
             Text(reason)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.pink)
+                .font(.caption)
+                .foregroundStyle(.red)
+                .lineLimit(1)
         case .unknown:
-            Text("点击连接")
-                .font(.caption2)
-                .foregroundStyle(.white.opacity(0.5))
+            EmptyView()
         }
-    }
-
-    private func tagPill(icon: String, text: String, tint: Color) -> some View {
-        Label(text, systemImage: icon)
-            .font(.caption2.weight(.semibold))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(tint.opacity(0.18), in: Capsule())
-            .foregroundStyle(.white.opacity(0.92))
     }
 }
 
@@ -377,9 +328,9 @@ struct ServerEditorSheet: View {
                     Text("自有域名正式 HTTPS 证书请保持关闭；仅在通过局域网 IP + 插件内置自签证书直连时开启。")
                 }
 
-                Section("iPhone 14 / 15 / 16 布局模式") {
+                Section("iPhone 布局模式") {
                     Picker("默认布局", selection: $layoutMode) {
-                        Text("智能适配").tag("smart")
+                        Text("智能并排").tag("smart")
                         Text("宽屏").tag("wide")
                         Text("完整 PC").tag("desktop")
                     }
@@ -412,7 +363,7 @@ struct ServerEditorSheet: View {
                                 case .online(let ms):
                                     Text("连通 · \(ms) ms").foregroundStyle(.green).font(.caption.bold())
                                 case .offline(let reason):
-                                    Text(reason).foregroundStyle(.pink).font(.caption.bold())
+                                    Text(reason).foregroundStyle(.red).font(.caption.bold())
                                 case .unknown:
                                     EmptyView()
                                 }
@@ -452,6 +403,5 @@ struct ServerEditorSheet: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
     }
 }

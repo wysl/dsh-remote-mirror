@@ -1,6 +1,6 @@
 {
   "name": "@wysl/dsh-remote-mirror",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "private": false,
   "license": "MIT",
   "description": "Single-port authenticated remote gateway for DeepSeek Harness: full PC layout & features on mobile (iOS 26/27 PWA + native iOS shell) over Domain + HTTPS + IP.",
