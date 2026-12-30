@@ -1,16 +1,141 @@
 import SwiftUI
+import UIKit
 import WebKit
 
+@MainActor
+final class WebController: ObservableObject {
+    weak var webView: WKWebView?
+
+    @Published var isLoading = true
+    @Published var estimatedProgress: Double = 0
+    @Published var canGoBack = false
+    @Published var canGoForward = false
+    @Published var pageTitle = ""
+    @Published var currentUrlString = ""
+    @Published var isOnline = true
+    @Published var viewportWidth = 1366
+    @Published var viewMode = "fit" // "fit" | "readable" | "native"
+    @Published var statusBarColor: Color = Color(red: 0.04, green: 0.07, blue: 0.13)
+
+    @Published var errorMessage: String?
+    @Published var errorHint: String?
+    @Published var isSslError = false
+
+    func load(url: URL) {
+        errorMessage = nil
+        errorHint = nil
+        isSslError = false
+        webView?.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 25))
+    }
+
+    func reload() {
+        errorMessage = nil
+        errorHint = nil
+        isSslError = false
+        if let webView {
+            if webView.url != nil {
+                webView.reload()
+            }
+        }
+    }
+
+    func goBack() {
+        webView?.goBack()
+    }
+
+    func goForward() {
+        webView?.goForward()
+    }
+
+    func setViewportWidth(_ width: Int) {
+        viewportWidth = width
+        eval("window.__DSH_RM_API__?.setViewportWidth(\(width));")
+    }
+
+    func setViewMode(_ mode: String) {
+        viewMode = mode
+        eval("window.__DSH_RM_API__?.setViewMode('\(mode)');")
+    }
+
+    func sendKey(_ key: String, ctrl: Bool = false, meta: Bool = false, shift: Bool = false, alt: Bool = false) {
+        let escaped = key.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'")
+        eval("window.__DSH_RM_API__?.sendKey('\(escaped)', {ctrl:\(ctrl),meta:\(meta),shift:\(shift),alt:\(alt)});")
+    }
+
+    func setCursorVisible(_ visible: Bool) {
+        eval("window.__DSH_RM_API__?.setCursorVisible(\(visible));")
+    }
+
+    func moveCursor(normX: CGFloat, normY: CGFloat) {
+        eval(String(format: "window.__DSH_RM_API__?.moveCursor(%.4f, %.4f);", Double(normX), Double(normY)))
+    }
+
+    func clickAt(normX: CGFloat, normY: CGFloat, button: String = "left") {
+        eval(String(format: "window.__DSH_RM_API__?.clickAt(%.4f, %.4f, '%@');", Double(normX), Double(normY), button))
+    }
+
+    func wheelAt(normX: CGFloat, normY: CGFloat, deltaX: CGFloat, deltaY: CGFloat) {
+        eval(String(format: "window.__DSH_RM_API__?.wheelAt(%.4f, %.4f, %.1f, %.1f);", Double(normX), Double(normY), Double(deltaX), Double(deltaY)))
+    }
+
+    func checkHealth() {
+        eval("window.__DSH_RM_API__?.checkHealth();")
+    }
+
+    func logout() {
+        eval("window.__DSH_RM_API__?.logout();")
+    }
+
+    func applyThemeColorString(_ css: String) {
+        if let color = Self.parseCssColor(css) {
+            statusBarColor = color
+        }
+    }
+
+    private func eval(_ js: String) {
+        webView?.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    private static func parseCssColor(_ raw: String) -> Color? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s.hasPrefix("#") {
+            let hex = String(s.dropFirst())
+            var val: UInt64 = 0
+            guard Scanner(string: hex).scanHexInt64(&val) else { return nil }
+            if hex.count == 6 {
+                let r = Double((val >> 16) & 0xFF) / 255.0
+                let g = Double((val >> 8) & 0xFF) / 255.0
+                let b = Double(val & 0xFF) / 255.0
+                return Color(red: r, green: g, blue: b)
+            }
+        } else if s.hasPrefix("rgb") {
+            let digits = s
+                .replacingOccurrences(of: "rgba(", with: "")
+                .replacingOccurrences(of: "rgb(", with: "")
+                .replacingOccurrences(of: ")", with: "")
+                .split(separator: ",")
+                .compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+            if digits.count >= 3 {
+                return Color(red: digits[0] / 255.0, green: digits[1] / 255.0, blue: digits[2] / 255.0)
+            }
+        }
+        return nil
+    }
+}
+
 struct DesktopWebView: UIViewRepresentable {
-    let url: URL
+    let entryUrl: URL
+    let targetHost: String?
     let allowSelfSignedForTargetHost: Bool
-    let reloadToken: UUID
+    let initialDesktopWidth: Int
+    @ObservedObject var controller: WebController
     let onLogout: () -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
-            targetHost: url.host?.lowercased(),
+            targetHost: targetHost?.lowercased(),
             allowSelfSignedForTargetHost: allowSelfSignedForTargetHost,
+            controller: controller,
             onLogout: onLogout
         )
     }
@@ -18,56 +143,139 @@ struct DesktopWebView: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.allowsInlineMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
         config.defaultWebpagePreferences.preferredContentMode = .desktop
+        config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.websiteDataStore = .default()
 
-        let controller = WKUserContentController()
-        controller.add(context.coordinator, name: "dshRemote")
-        config.userContentController = controller
+        let userContent = WKUserContentController()
+        userContent.add(context.coordinator, name: "dshRemote")
+
+        // Inject native app descriptor BEFORE page scripts so mirror-runtime hides duplicate web dock
+        let bootJs = """
+        window.__DSH_NATIVE_APP__ = {
+          platform: 'ios',
+          desktopWidth: \(initialDesktopWidth),
+          version: '0.2.0'
+        };
+        """
+        let bootScript = WKUserScript(source: bootJs, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        userContent.addUserScript(bootScript)
+        config.userContentController = userContent
 
         let webView = WKWebView(frame: .zero, configuration: config)
+        webView.customUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
         webView.navigationDelegate = context.coordinator
+        webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
+        webView.allowsLinkPreview = false
         webView.scrollView.bouncesZoom = true
-        webView.scrollView.minimumZoomScale = 0.2
-        webView.scrollView.maximumZoomScale = 3.0
+        webView.scrollView.minimumZoomScale = 0.22
+        webView.scrollView.maximumZoomScale = 4.0
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.isOpaque = false
-        webView.backgroundColor = UIColor(red: 0.03, green: 0.05, blue: 0.10, alpha: 1.0)
-        webView.load(URLRequest(url: url))
-        context.coordinator.lastReloadToken = reloadToken
+        webView.backgroundColor = UIColor(red: 0.04, green: 0.07, blue: 0.13, alpha: 1.0)
+
+        context.coordinator.attachObservers(to: webView)
+        controller.webView = webView
+        controller.viewportWidth = initialDesktopWidth
+        controller.load(url: entryUrl)
         return webView
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
-        if context.coordinator.lastReloadToken != reloadToken {
-            context.coordinator.lastReloadToken = reloadToken
-            webView.reload()
-        }
+        context.coordinator.allowSelfSignedForTargetHost = allowSelfSignedForTargetHost
     }
 
-    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
-        private let targetHost: String?
-        private let allowSelfSignedForTargetHost: Bool
-        private let onLogout: () -> Void
-        var lastReloadToken: UUID?
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) {
+        coordinator.detachObservers()
+        uiView.configuration.userContentController.removeScriptMessageHandler(forName: "dshRemote")
+    }
 
-        init(targetHost: String?, allowSelfSignedForTargetHost: Bool, onLogout: @escaping () -> Void) {
+    @MainActor
+    final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
+        private let targetHost: String?
+        var allowSelfSignedForTargetHost: Bool
+        private let controller: WebController
+        private let onLogout: () -> Void
+
+        private var observations: [NSKeyValueObservation] = []
+        private var downloadDestinations: [ObjectIdentifier: URL] = [:]
+
+        init(
+            targetHost: String?,
+            allowSelfSignedForTargetHost: Bool,
+            controller: WebController,
+            onLogout: @escaping () -> Void
+        ) {
             self.targetHost = targetHost
             self.allowSelfSignedForTargetHost = allowSelfSignedForTargetHost
+            self.controller = controller
             self.onLogout = onLogout
         }
 
+        func attachObservers(to webView: WKWebView) {
+            observations = [
+                webView.observe(\.estimatedProgress, options: [.new]) { [weak self] wv, _ in
+                    Task { @MainActor in self?.controller.estimatedProgress = wv.estimatedProgress }
+                },
+                webView.observe(\.isLoading, options: [.new]) { [weak self] wv, _ in
+                    Task { @MainActor in self?.controller.isLoading = wv.isLoading }
+                },
+                webView.observe(\.canGoBack, options: [.new]) { [weak self] wv, _ in
+                    Task { @MainActor in self?.controller.canGoBack = wv.canGoBack }
+                },
+                webView.observe(\.canGoForward, options: [.new]) { [weak self] wv, _ in
+                    Task { @MainActor in self?.controller.canGoForward = wv.canGoForward }
+                },
+                webView.observe(\.title, options: [.new]) { [weak self] wv, _ in
+                    Task { @MainActor in self?.controller.pageTitle = wv.title ?? "" }
+                },
+                webView.observe(\.url, options: [.new]) { [weak self] wv, _ in
+                    Task { @MainActor in self?.controller.currentUrlString = wv.url?.absoluteString ?? "" }
+                },
+            ]
+        }
+
+        func detachObservers() {
+            observations.forEach { $0.invalidate() }
+            observations.removeAll()
+        }
+
+        // MARK: - WKScriptMessageHandler
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
             guard message.name == "dshRemote",
                   let dict = message.body as? [String: Any],
                   let type = dict["type"] as? String else { return }
-            if type == "logout" {
-                DispatchQueue.main.async { [onLogout] in
-                    onLogout()
+
+            let payload = dict["payload"] as? [String: Any]
+            switch type {
+            case "logout":
+                onLogout()
+            case "ready", "state":
+                if let w = payload?["viewportWidth"] as? Int {
+                    controller.viewportWidth = w
                 }
+                if let mode = payload?["viewMode"] as? String {
+                    controller.viewMode = mode
+                }
+                if let theme = payload?["themeColor"] as? String {
+                    controller.applyThemeColorString(theme)
+                }
+            case "health":
+                if let online = payload?["online"] as? Bool {
+                    controller.isOnline = online
+                }
+                if let theme = payload?["themeColor"] as? String {
+                    controller.applyThemeColorString(theme)
+                }
+            default:
+                break
             }
         }
 
+        // MARK: - WKNavigationDelegate
         func webView(
             _ webView: WKWebView,
             didReceive challenge: URLAuthenticationChallenge,
@@ -83,6 +291,190 @@ struct DesktopWebView: UIViewRepresentable {
                 return
             }
             completionHandler(.performDefaultHandling, nil)
+        }
+
+        func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            controller.errorMessage = nil
+            controller.errorHint = nil
+            controller.isSslError = false
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            controller.isOnline = true
+            controller.errorMessage = nil
+        }
+
+        func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+            handleNavigationError(error)
+        }
+
+        func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            handleNavigationError(error)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            if navigationAction.shouldPerformDownload {
+                decisionHandler(.download)
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationResponse: WKNavigationResponse,
+            decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
+        ) {
+            if !navigationResponse.canShowMIMEType {
+                decisionHandler(.download)
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+            download.delegate = self
+        }
+
+        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+            download.delegate = self
+        }
+
+        private func handleNavigationError(_ error: Error) {
+            let nsErr = error as NSError
+            // Ignore benign user-cancelled navigation (-999) or frame load interrupted by download (102)
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return }
+            if nsErr.domain == "WebKitErrorDomain" && nsErr.code == 102 { return }
+
+            controller.isOnline = false
+            controller.errorMessage = nsErr.localizedDescription
+
+            if nsErr.domain == NSURLErrorDomain {
+                switch nsErr.code {
+                case NSURLErrorServerCertificateUntrusted,
+                     NSURLErrorServerCertificateHasUnknownRoot,
+                     NSURLErrorSecureConnectionFailed:
+                    controller.isSslError = true
+                    controller.errorHint = "该主机的 HTTPS 证书未被系统信任。如果是局域网 IP / 自签证书，请在主机设置中开启「信任目标主机的自签名本地证书」。"
+                case NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost:
+                    controller.errorHint = "无法连接到 PC 端单端口网关，请确认 PC 上的 DeepSeek Harness 正在运行、端口已放行防火墙且网络可达。"
+                case NSURLErrorTimedOut:
+                    controller.errorHint = "连接超时，请检查路由器端口映射、公网域名解析或 Wi-Fi 局域网连通性。"
+                case NSURLErrorNotConnectedToInternet:
+                    controller.errorHint = "当前 iPhone 似乎处于离线状态，请检查网络后重试。"
+                default:
+                    controller.errorHint = "请检查服务器地址、端口及 TLS 模式设置。"
+                }
+            }
+        }
+
+        // MARK: - WKUIDelegate (Alerts, Confirm, Prompt, target="_blank")
+        func webView(
+            _ webView: WKWebView,
+            createWebViewWith configuration: WKWebViewConfiguration,
+            for navigationAction: WKNavigationAction,
+            windowFeatures: WKWindowFeatures
+        ) -> WKWebView? {
+            if let url = navigationAction.request.url {
+                if let host = url.host?.lowercased(), host == targetHost {
+                    webView.load(navigationAction.request)
+                } else {
+                    UIApplication.shared.open(url)
+                }
+            }
+            return nil
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptAlertPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping () -> Void
+        ) {
+            let alert = UIAlertController(title: "DSH 提示", message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "好", style: .default) { _ in completionHandler() })
+            presentOnTop(alert) { completionHandler() }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptConfirmPanelWithMessage message: String,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping (Bool) -> Void
+        ) {
+            let alert = UIAlertController(title: "DSH 确认", message: message, preferredStyle: .alert)
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(false) })
+            alert.addAction(UIAlertAction(title: "确认", style: .default) { _ in completionHandler(true) })
+            presentOnTop(alert) { completionHandler(false) }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            runJavaScriptTextInputPanelWithPrompt prompt: String,
+            defaultText: String?,
+            initiatedByFrame frame: WKFrameInfo,
+            completionHandler: @escaping (String?) -> Void
+        ) {
+            let alert = UIAlertController(title: "DSH 输入", message: prompt, preferredStyle: .alert)
+            alert.addTextField { $0.text = defaultText }
+            alert.addAction(UIAlertAction(title: "取消", style: .cancel) { _ in completionHandler(nil) })
+            alert.addAction(UIAlertAction(title: "确定", style: .default) { _ in
+                completionHandler(alert.textFields?.first?.text)
+            })
+            presentOnTop(alert) { completionHandler(nil) }
+        }
+
+        // MARK: - WKDownloadDelegate
+        func download(
+            _ download: WKDownload,
+            decideDestinationUsing response: URLResponse,
+            suggestedFilename: String,
+            completionHandler: @escaping (URL?) -> Void
+        ) {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("DSHDownloads", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let safeName = suggestedFilename.isEmpty ? "download.bin" : suggestedFilename
+            let dest = dir.appendingPathComponent("\(Int(Date().timeIntervalSince1970))-\(safeName)")
+            downloadDestinations[ObjectIdentifier(download)] = dest
+            completionHandler(dest)
+        }
+
+        func downloadDidFinish(_ download: WKDownload) {
+            let key = ObjectIdentifier(download)
+            guard let fileUrl = downloadDestinations.removeValue(forKey: key) else { return }
+            let activity = UIActivityViewController(activityItems: [fileUrl], applicationActivities: nil)
+            presentOnTop(activity, fallback: nil)
+        }
+
+        func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+            downloadDestinations.removeValue(forKey: ObjectIdentifier(download))
+        }
+
+        private func presentOnTop(_ vc: UIViewController, fallback: (() -> Void)?) {
+            guard let root = Self.topViewController() else {
+                fallback?()
+                return
+            }
+            if let pop = vc.popoverPresentationController {
+                pop.sourceView = root.view
+                pop.sourceRect = CGRect(x: root.view.bounds.midX, y: root.view.bounds.midY, width: 1, height: 1)
+                pop.permittedArrowDirections = []
+            }
+            root.present(vc, animated: true)
+        }
+
+        private static func topViewController() -> UIViewController? {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            let window = scenes.flatMap(\.windows).first(where: \.isKeyWindow)
+            var top = window?.rootViewController
+            while let presented = top?.presentedViewController {
+                top = presented
+            }
+            return top
         }
     }
 }
