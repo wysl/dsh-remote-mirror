@@ -4,13 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       macos_runner:
-        description: 'macOS runner label (Intel pool has minimal queue)'
+        description: 'macOS runner label'
         required: false
-        default: 'macos-15-intel'
+        default: 'macos-15'
         type: choice
         options:
-          - macos-15-intel
           - macos-15
+          - macos-15-intel
+          - macos-14
           - macos-26
   push:
     branches:
@@ -60,7 +61,7 @@ jobs:
           path: release-assets/*.tgz
 
   build-ios:
-    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v6
