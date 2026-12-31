@@ -9,6 +9,9 @@ struct HomeView: View {
     @AppStorage("dsh_rm_handle_style") private var handleStyle: String = "edge"
     @AppStorage("dsh_rm_device_name") private var customDeviceName: String = ""
 
+    @StateObject private var updateChecker = UpdateChecker()
+    @Environment(\.openURL) private var openURL
+
     @State private var showScanner = false
     @State private var editingProfile: ServerProfile?
     @State private var pickingProfile: ServerProfile?
@@ -43,6 +46,7 @@ struct HomeView: View {
         }
         .onAppear {
             store.pingAll()
+            Task { await updateChecker.autoCheckOnce() }
         }
         .sheet(isPresented: $showScanner) {
             QRScannerSheet { result in
@@ -119,6 +123,34 @@ struct HomeView: View {
 
     private var hostListView: some View {
         List {
+            if updateChecker.hasUpdate, let latest = updateChecker.latestVersion {
+                Section {
+                    Button {
+                        openURL(updateChecker.releaseUrl ?? updateChecker.fallbackReleasesPage)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(Color.accentColor)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("发现新版本 v\(latest)")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text("当前 v\(updateChecker.currentVersion) · 点击前往 GitHub Releases 下载新版 IPA")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "arrow.up.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
             Section {
                 ForEach(store.profiles) { profile in
                     hostRow(profile)
@@ -194,6 +226,38 @@ struct HomeView: View {
                 Text("默认体验")
             } footer: {
                 Text("进入桌面后，左边缘右滑开关侧栏，右边缘左滑随时呼出控制面板。")
+            }
+
+            Section {
+                Button {
+                    if updateChecker.hasUpdate {
+                        openURL(updateChecker.releaseUrl ?? updateChecker.fallbackReleasesPage)
+                    } else {
+                        Task { await updateChecker.check(silent: false) }
+                    }
+                } label: {
+                    HStack {
+                        Label("应用版本", systemImage: "sparkles")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if updateChecker.isChecking {
+                            ProgressView().controlSize(.small)
+                        } else if updateChecker.hasUpdate, let latest = updateChecker.latestVersion {
+                            Text("新版本 v\(latest)")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.accentColor, in: Capsule())
+                        } else {
+                            Text(updateChecker.statusText ?? "v\(updateChecker.currentVersion)")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            } header: {
+                Text("关于与更新")
             }
         }
         .listStyle(.insetGrouped)
@@ -468,6 +532,7 @@ struct ServerEditorSheet: View {
     @State private var keepScreenAwake: Bool
     @State private var probeResults: [Int: HostReachability] = [:]
     @State private var isProbing = false
+    @State private var pinnedCerts: [CertificatePinRecord] = []
 
     private let widthChoices = [1180, 1280, 1366, 1440, 1680]
     private let maxEndpoints = 3
@@ -573,7 +638,31 @@ struct ServerEditorSheet: View {
                     Toggle("信任该主机的自签名本地证书", isOn: $allowSelfSigned)
                     Toggle("连接时保持屏幕常亮", isOn: $keepScreenAwake)
                 } footer: {
-                    Text("自有域名正式 HTTPS 证书请保持关闭；仅在通过局域网/VPN IP + 插件内置自签证书直连时开启。")
+                    Text("开启自签信任后将自动启用 TOFU 证书指纹固定（首次连接记录 SHA-256 指纹，后续若突变将拦截告警防中间人攻击）。")
+                }
+
+                if !pinnedCerts.isEmpty {
+                    Section {
+                        ForEach(pinnedCerts) { pin in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(pin.hostKey)
+                                    .font(.caption.monospaced().weight(.semibold))
+                                Text("SHA-256: \(CertificatePinStore.shortFingerprint(pin.sha256))")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Button(role: .destructive) {
+                            if let existing {
+                                CertificatePinStore.shared.clearPins(for: existing)
+                                pinnedCerts = []
+                            }
+                        } label: {
+                            Label("重置已固定证书指纹", systemImage: "lock.rotation")
+                        }
+                    } header: {
+                        Text("已固定证书指纹 (TOFU)")
+                    }
                 }
 
                 Section("iPhone 布局模式") {
@@ -635,6 +724,11 @@ struct ServerEditorSheet: View {
             }
             .navigationTitle(existing == nil ? "添加 PC 主机" : "编辑主机")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                if let existing {
+                    pinnedCerts = CertificatePinStore.shared.allPins(for: existing)
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }

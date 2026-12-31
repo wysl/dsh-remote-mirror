@@ -362,7 +362,7 @@ function buildMirrorInjection(config: GatewayConfig): string {
     desktopViewportWidth: config.desktopViewportWidth || 1366,
     healthPath: '/__dsh_remote/health',
     logoutPath: '/__auth/logout',
-    version: '0.4.6',
+    version: '0.4.8',
   });
   return [
     `<!-- dsh-remote-mirror iOS 26/27 & Full PC Layout Layer -->`,
@@ -860,6 +860,11 @@ self.addEventListener('fetch', () => {});
       return;
     }
 
+    if (pathname === '/__auth/handoff') {
+      await this.handleAuthHandoff(req, res, urlObj);
+      return;
+    }
+
     if (pathname === '/__auth/logout') {
       if (req.method !== 'POST') {
         sendJson(res, 405, { ok: false, error: 'Method not allowed; use POST to logout.' });
@@ -1081,6 +1086,51 @@ self.addEventListener('fetch', () => {});
     this.authStore.clearFailures(clientIp);
     this.setSessionCookie(res, req, redeemed.cookieValue);
     sendJson(res, 200, { ok: true, sessionId: redeemed.session.id, redirect });
+  }
+
+  private async handleAuthHandoff(req: IncomingMessage, res: ServerResponse, urlObj: URL): Promise<void> {
+    const clientIp = getClientIp(req, this.config.trustProxy);
+    const limit = this.authStore.checkRateLimit(clientIp);
+    if (!limit.allowed) {
+      res.setHeader('retry-after', String(limit.retryAfterSec));
+      sendJson(res, 429, { ok: false, error: `尝试次数过多，请 ${limit.retryAfterSec} 秒后再试` });
+      return;
+    }
+
+    // POST /__auth/handoff: authenticated session mints a 30s single-use cross-endpoint handoff token
+    if (req.method === 'POST') {
+      const cookies = parseCookies(req.headers.cookie);
+      const rawCookie = cookies[SESSION_COOKIE_NAME];
+      const minted = rawCookie ? this.authStore.createHandoffToken(rawCookie) : null;
+      if (!minted) {
+        sendJson(res, 401, { ok: false, error: 'Authentication required' });
+        return;
+      }
+      sendJson(res, 200, { ok: true, token: minted.token, expiresAt: minted.expiresAt });
+      return;
+    }
+
+    // GET /__auth/handoff?t=<token>&next=<path>: redeem on sibling endpoint (LAN IP / VPN IP / domain)
+    if (req.method === 'GET') {
+      const token = urlObj.searchParams.get('t') || '';
+      const nextPath = sanitizeRedirectPath(urlObj.searchParams.get('next') || '/');
+      const redeemed = this.authStore.redeemHandoffToken(token, clientIp);
+      if (!redeemed) {
+        this.authStore.recordFailure(clientIp);
+        res.statusCode = 303;
+        res.setHeader('location', `/__auth/login?next=${encodeURIComponent(nextPath)}`);
+        res.end();
+        return;
+      }
+      this.authStore.clearFailures(clientIp);
+      this.setSessionCookie(res, req, redeemed.cookieValue);
+      res.statusCode = 303;
+      res.setHeader('location', nextPath);
+      res.end();
+      return;
+    }
+
+    sendJson(res, 405, { ok: false, error: 'Method not allowed' });
   }
 
   private async proxyHttpToUpstream(req: IncomingMessage, res: ServerResponse, urlObj: URL): Promise<void> {

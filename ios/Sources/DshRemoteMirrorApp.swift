@@ -18,11 +18,22 @@ struct DshRemoteMirrorApp: App {
             ZStack {
                 if let session = activeSession {
                     WorkspaceView(
+                        store: store,
                         profile: session.profile,
                         entryUrl: session.entryUrl,
                         onUpdateProfile: { updated in
                             store.upsert(updated)
                             activeSession = ActiveSession(profile: updated, entryUrl: session.entryUrl)
+                        },
+                        onSwitchEndpoint: { newUrl in
+                            store.markConnected(session.profile)
+                            activeSession = ActiveSession(profile: session.profile, entryUrl: newUrl)
+                        },
+                        onSwitchHost: { nextProfile, nextUrl in
+                            store.markConnected(nextProfile)
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                activeSession = ActiveSession(profile: nextProfile, entryUrl: nextUrl)
+                            }
                         },
                         onExit: {
                             withAnimation(.easeInOut(duration: 0.22)) {
@@ -46,7 +57,7 @@ struct DshRemoteMirrorApp: App {
                 didCheckAutoConnect = true
                 if autoConnectLast,
                    let recent = store.profiles.sorted(by: { ($0.lastConnectedAt ?? .distantPast) > ($1.lastConnectedAt ?? .distantPast) }).first,
-                   let url = recent.baseURL {
+                   let url = store.bestOnlineURL(for: recent) {
                     store.markConnected(recent)
                     activeSession = ActiveSession(profile: recent, entryUrl: url)
                 }

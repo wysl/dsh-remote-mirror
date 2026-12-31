@@ -55,6 +55,14 @@ final class WebController: ObservableObject {
     @Published var errorMessage: String?
     @Published var errorHint: String?
     @Published var isSslError = false
+    @Published var certMismatch: CertificateMismatchEvent?
+    @Published var downloadNotice: String?
+    @Published var downloadIsError = false
+    @Published var reconnectBanner: String?
+    @Published var suggestedFallbackUrl: URL?
+    @Published var suggestedFallbackLabel: String?
+
+    private var downloadToastTask: Task<Void, Never>?
 
     static func detectDeviceTierLabel(width: CGFloat, height: CGFloat) -> String {
         let shortSide = min(width, height)
@@ -64,11 +72,93 @@ final class WebController: ObservableObject {
         return "iPhone 14/15/16 / Pro (6.1\")"
     }
 
-    func load(url: URL) {
+    func load(url: URL, profile: ServerProfile? = nil) {
         errorMessage = nil
         errorHint = nil
         isSslError = false
-        webView?.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 25))
+        reconnectBanner = nil
+        suggestedFallbackUrl = nil
+        suggestedFallbackLabel = nil
+
+        if let profile {
+            Task { @MainActor in
+                await ServerStore.syncSessionCookie(for: profile, targetUrl: url)
+                self.webView?.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 25))
+            }
+        } else {
+            webView?.load(URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 25))
+        }
+    }
+
+    func showDownloadNotice(_ text: String, isError: Bool = false, autoDismissSeconds: Double? = nil) {
+        downloadToastTask?.cancel()
+        downloadIsError = isError
+        downloadNotice = text
+        if let secs = autoDismissSeconds {
+            downloadToastTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: UInt64(secs * 1_000_000_000))
+                if !Task.isCancelled {
+                    self.downloadNotice = nil
+                }
+            }
+        }
+    }
+
+    func verifyAndRecoverAfterForeground(currentUrl: URL, profile: ServerProfile, store: ServerStore) async {
+        let probeRes = await ServerStore.probe(urlString: currentUrl.absoluteString, allowSelfSigned: profile.allowSelfSigned)
+        switch probeRes {
+        case .online:
+            reconnectBanner = nil
+            suggestedFallbackUrl = nil
+            suggestedFallbackLabel = nil
+            if webView?.url == nil {
+                load(url: currentUrl, profile: profile)
+                return
+            }
+            // Probe live JS responsiveness; if iOS suspended/broke the WebSocket or JS context, reload gently
+            let alive: Bool = await withCheckedContinuation { cont in
+                guard let wv = webView else {
+                    cont.resume(returning: false)
+                    return
+                }
+                wv.evaluateJavaScript("typeof window.__DSH_RM_API__ !== 'undefined' && document.readyState === 'complete'") { result, err in
+                    if err != nil {
+                        cont.resume(returning: false)
+                    } else {
+                        cont.resume(returning: (result as? Bool) == true)
+                    }
+                }
+            }
+            if !alive {
+                reload()
+            } else {
+                checkHealth()
+            }
+        case .offline(let reason):
+            isOnline = false
+            // Ping sibling endpoints in parallel to offer 1-tap seamless failover if another IP/domain is online
+            await store.ping(profile)
+            let currentNorm = ServerURLHelper.normalize(currentUrl.absoluteString).lowercased()
+            var bestAlt: (url: URL, ms: Int)?
+            for ep in profile.endpoints where ep.lowercased() != currentNorm {
+                if case .online(let ms) = store.status(for: profile, endpoint: ep), let u = URL(string: ep) {
+                    if bestAlt == nil || ms < bestAlt!.ms {
+                        bestAlt = (u, ms)
+                    }
+                }
+            }
+            if let alt = bestAlt {
+                suggestedFallbackUrl = alt.url
+                suggestedFallbackLabel = "\(ServerProfile.displayHost(for: alt.url.absoluteString)) (\(alt.ms) ms)"
+                reconnectBanner = "当前线路已断开（\(reason)）"
+            } else {
+                suggestedFallbackUrl = nil
+                suggestedFallbackLabel = nil
+                reconnectBanner = "当前连接已断开（\(reason)）"
+            }
+        default:
+            checkHealth()
+        }
     }
 
     func reload() {
@@ -208,7 +298,12 @@ final class WebController: ObservableObject {
         eval("window.__DSH_RM_API__?.checkHealth();")
     }
 
-    func logout() {
+    func logout(profile: ServerProfile? = nil) {
+        if let profile {
+            Task { @MainActor in
+                await ServerStore.clearSessionCookies(for: profile)
+            }
+        }
         eval("window.__DSH_RM_API__?.logout();")
     }
 
@@ -343,6 +438,7 @@ final class KeyboardAvoidingWebContainer: UIView {
 }
 
 struct DesktopWebView: UIViewRepresentable {
+    let profile: ServerProfile
     let entryUrl: URL
     let targetHost: String?
     let allowSelfSignedForTargetHost: Bool
@@ -395,7 +491,7 @@ struct DesktopWebView: UIViewRepresentable {
           screenHeightPt: \(Int(initH)),
           deviceTier: '\(escapedTier)',
           deviceName: '\(escapedDeviceName)',
-          version: '0.4.7'
+          version: '0.4.8'
         };
         (function () {
           if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && !CSS.__dshRmPatchedOverflowAnchor) {
@@ -456,7 +552,7 @@ struct DesktopWebView: UIViewRepresentable {
         controller.webView = webView
         controller.viewportWidth = initialDesktopWidth
         controller.viewMode = initialLayoutMode
-        controller.load(url: entryUrl)
+        controller.load(url: entryUrl, profile: profile)
         return KeyboardAvoidingWebContainer(webView: webView)
     }
 
@@ -656,10 +752,9 @@ struct DesktopWebView: UIViewRepresentable {
             }
         }
 
-        // MARK: - WKNavigationDelegate
-        func webView(
-            _ webView: WKWebView,
-            didReceive challenge: URLAuthenticationChallenge,
+        // MARK: - WKNavigationDelegate (with TOFU Certificate Pinning)
+        private func handleTrustChallenge(
+            _ challenge: URLAuthenticationChallenge,
             completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
         ) {
             let space = challenge.protectionSpace
@@ -668,10 +763,34 @@ struct DesktopWebView: UIViewRepresentable {
                let host = targetHost,
                space.host.lowercased() == host,
                let trust = space.serverTrust {
-                completionHandler(.useCredential, URLCredential(trust: trust))
+                switch CertificatePinStore.shared.evaluateAndPin(trust: trust, host: space.host, port: space.port) {
+                case .trusted:
+                    completionHandler(.useCredential, URLCredential(trust: trust))
+                case .mismatch(let event):
+                    controller.certMismatch = event
+                    controller.isSslError = true
+                    controller.errorMessage = "检测到主机证书指纹变化（已拦截连接）"
+                    controller.errorHint = "该主机自签证书与首次连接时固定的 SHA-256 指纹不一致，可能是公共网络中间人攻击或 PC 端重建了证书。"
+                    completionHandler(.cancelAuthenticationChallenge, nil)
+                case .unavailable:
+                    completionHandler(.performDefaultHandling, nil)
+                }
                 return
             }
             completionHandler(.performDefaultHandling, nil)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            handleTrustChallenge(challenge, completionHandler: completionHandler)
+        }
+
+        func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            // Auto-recover when iOS terminates the WebContent process in background
+            webView.reload()
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
@@ -683,6 +802,9 @@ struct DesktopWebView: UIViewRepresentable {
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
             controller.isOnline = true
             controller.errorMessage = nil
+            controller.reconnectBanner = nil
+            controller.suggestedFallbackUrl = nil
+            controller.suggestedFallbackLabel = nil
             (webView as? CleanDesktopWKWebView)?.stripInputAccessoryBar()
         }
 
@@ -711,6 +833,13 @@ struct DesktopWebView: UIViewRepresentable {
             decidePolicyFor navigationResponse: WKNavigationResponse,
             decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
         ) {
+            if let httpRes = navigationResponse.response as? HTTPURLResponse {
+                let disp = (httpRes.value(forHTTPHeaderField: "Content-Disposition") ?? "").lowercased()
+                if disp.contains("attachment") {
+                    decisionHandler(.download)
+                    return
+                }
+            }
             if !navigationResponse.canShowMIMEType {
                 decisionHandler(.download)
                 return
@@ -813,6 +942,14 @@ struct DesktopWebView: UIViewRepresentable {
         // MARK: - WKDownloadDelegate
         func download(
             _ download: WKDownload,
+            didReceive challenge: URLAuthenticationChallenge,
+            completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+        ) {
+            handleTrustChallenge(challenge, completionHandler: completionHandler)
+        }
+
+        func download(
+            _ download: WKDownload,
             decideDestinationUsing response: URLResponse,
             suggestedFilename: String,
             completionHandler: @escaping (URL?) -> Void
@@ -820,20 +957,25 @@ struct DesktopWebView: UIViewRepresentable {
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent("DSHDownloads", isDirectory: true)
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let safeName = suggestedFilename.isEmpty ? "download.bin" : suggestedFilename
-            let dest = dir.appendingPathComponent("\(Int(Date().timeIntervalSince1970))-\(safeName)")
+            let subDir = dir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try? FileManager.default.createDirectory(at: subDir, withIntermediateDirectories: true)
+            let dest = subDir.appendingPathComponent(safeName)
             downloadDestinations[ObjectIdentifier(download)] = dest
+            controller.showDownloadNotice("正在下载 \(safeName)…")
             completionHandler(dest)
         }
 
         func downloadDidFinish(_ download: WKDownload) {
             let key = ObjectIdentifier(download)
             guard let fileUrl = downloadDestinations.removeValue(forKey: key) else { return }
+            controller.showDownloadNotice("已下载：\(fileUrl.lastPathComponent)", isError: false, autoDismissSeconds: 3.0)
             let activity = UIActivityViewController(activityItems: [fileUrl], applicationActivities: nil)
             presentOnTop(activity, fallback: nil)
         }
 
         func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
             downloadDestinations.removeValue(forKey: ObjectIdentifier(download))
+            controller.showDownloadNotice("下载失败：\(error.localizedDescription)", isError: true, autoDismissSeconds: 4.0)
         }
 
         private func presentOnTop(_ vc: UIViewController, fallback: (() -> Void)?) {

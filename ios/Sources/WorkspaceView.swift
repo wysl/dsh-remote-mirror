@@ -1,9 +1,18 @@
 import SwiftUI
 
+private enum ControlSheetTab: String, CaseIterable {
+    case controls = "操控"
+    case network = "线路"
+    case settings = "设置"
+}
+
 struct WorkspaceView: View {
+    @ObservedObject var store: ServerStore
     let profile: ServerProfile
     let entryUrl: URL
     let onUpdateProfile: (ServerProfile) -> Void
+    let onSwitchEndpoint: (URL) -> Void
+    let onSwitchHost: (ServerProfile, URL) -> Void
     let onExit: () -> Void
 
     @Environment(\.scenePhase) private var scenePhase
@@ -11,8 +20,10 @@ struct WorkspaceView: View {
     @StateObject private var webController = WebController()
 
     @State private var showControlsSheet = false
+    @State private var controlTab: ControlSheetTab = .controls
     @State private var showTrackpad = false
     @State private var keepScreenAwake: Bool
+    @State private var lastBackgroundAt: Date?
 
     // Handle style: "hidden" (default — zero extra bars, right-edge swipe left opens console),
     // "edge" (distinct frosted chevron pull-tab, never mistaken for a scrollbar), "dot" (28x28)
@@ -28,14 +39,20 @@ struct WorkspaceView: View {
     private let hapticLight = UIImpactFeedbackGenerator(style: .light)
 
     init(
+        store: ServerStore,
         profile: ServerProfile,
         entryUrl: URL,
         onUpdateProfile: @escaping (ServerProfile) -> Void,
+        onSwitchEndpoint: @escaping (URL) -> Void,
+        onSwitchHost: @escaping (ServerProfile, URL) -> Void,
         onExit: @escaping () -> Void
     ) {
+        self.store = store
         self.profile = profile
         self.entryUrl = entryUrl
         self.onUpdateProfile = onUpdateProfile
+        self.onSwitchEndpoint = onSwitchEndpoint
+        self.onSwitchHost = onSwitchHost
         self.onExit = onExit
         _keepScreenAwake = State(initialValue: profile.keepScreenAwake)
     }
@@ -52,6 +69,7 @@ struct WorkspaceView: View {
 
                 // Main full-PC WebView filling safe area cleanly & shrinking automatically above keyboard
                 DesktopWebView(
+                    profile: profile,
                     entryUrl: entryUrl,
                     targetHost: entryUrl.host ?? profile.baseURL?.host,
                     allowSelfSignedForTargetHost: profile.allowSelfSigned,
@@ -63,6 +81,71 @@ struct WorkspaceView: View {
                     onOpenControls: { showControlsSheet = true },
                     onLogout: onExit
                 )
+
+                // Top non-blocking banners (foreground reconnect / failover + download toast)
+                VStack(spacing: 8) {
+                    if let notice = webController.downloadNotice {
+                        HStack(spacing: 8) {
+                            Image(systemName: webController.downloadIsError ? "exclamationmark.triangle.fill" : "arrow.down.circle.fill")
+                                .foregroundStyle(webController.downloadIsError ? .red : .accentColor)
+                            Text(notice)
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .shadow(color: .black.opacity(0.14), radius: 8, y: 2)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+
+                    if let banner = webController.reconnectBanner {
+                        HStack(spacing: 10) {
+                            Image(systemName: "wifi.exclamationmark")
+                                .foregroundStyle(.orange)
+                            Text(banner)
+                                .font(.caption.weight(.medium))
+                                .lineLimit(1)
+                            Spacer(minLength: 4)
+                            if let altUrl = webController.suggestedFallbackUrl {
+                                Button("切至 \(webController.suggestedFallbackLabel ?? "备用线路")") {
+                                    hapticLight.impactOccurred()
+                                    onSwitchEndpoint(altUrl)
+                                }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.mini)
+                            } else {
+                                Button("重连") {
+                                    hapticLight.impactOccurred()
+                                    webController.reload()
+                                }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.mini)
+                            }
+                            Button {
+                                webController.reconnectBanner = nil
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .shadow(color: .black.opacity(0.16), radius: 10, y: 3)
+                        .padding(.horizontal, 12)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+
+                    Spacer()
+                }
+                .padding(.top, 8)
+                .zIndex(20)
 
                 // Top hairline loading progress bar
                 if webController.isLoading && webController.estimatedProgress < 0.98 {
@@ -130,9 +213,43 @@ struct WorkspaceView: View {
             webController.setAutoCollapseOnInput(newValue)
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active {
-                webController.checkHealth()
+            if phase == .background {
+                lastBackgroundAt = Date()
+            } else if phase == .active {
+                let wasBackgrounded = lastBackgroundAt != nil
+                lastBackgroundAt = nil
+                if wasBackgrounded {
+                    Task {
+                        await webController.verifyAndRecoverAfterForeground(
+                            currentUrl: entryUrl,
+                            profile: profile,
+                            store: store
+                        )
+                    }
+                } else {
+                    webController.checkHealth()
+                }
             }
+        }
+        .alert(item: $webController.certMismatch) { event in
+            Alert(
+                title: Text("安全警告：证书指纹已变化"),
+                message: Text(
+                    "主机 \(event.hostKey) 返回的自签证书与首次固定指纹不一致！\n\n" +
+                    "已固定指纹：\n\(CertificatePinStore.shortFingerprint(event.expectedSha256))\n\n" +
+                    "新收到指纹：\n\(CertificatePinStore.shortFingerprint(event.receivedSha256))\n\n" +
+                    "若非你本人在 PC 端重新生成过证书，请立即取消以防范公共网络中间人攻击。"
+                ),
+                primaryButton: .destructive(Text("确认更新指纹并重连")) {
+                    CertificatePinStore.shared.acceptNewPin(
+                        hostKey: event.hostKey,
+                        sha256: event.receivedSha256,
+                        subject: event.subject
+                    )
+                    webController.load(url: entryUrl, profile: profile)
+                },
+                secondaryButton: .cancel(Text("保持拦截（推荐）"))
+            )
         }
     }
 
@@ -268,166 +385,289 @@ struct WorkspaceView: View {
         )
     }
 
-    // MARK: - Native iOS 26/27 Half-Screen Sheet Control Console
+    // MARK: - Native iOS 26/27 3-Tab Control Console (Option A: 操控 | 线路 | 设置)
     private func controlsSheet(deviceLabel: String, isLandscape: Bool) -> some View {
         let pct = Int((webController.currentScale * 100).rounded())
 
         return NavigationStack {
-            List {
-                // Quick Actions (Thumb-friendly 44pt native rows)
-                Section {
-                    Button {
-                        hapticLight.impactOccurred()
-                        webController.toggleSidebar()
-                        showControlsSheet = false
-                    } label: {
-                        Label("收起 / 展开 DSH 侧边栏", systemImage: "sidebar.left")
+            VStack(spacing: 0) {
+                Picker("面板分页", selection: $controlTab) {
+                    ForEach(ControlSheetTab.allCases, id: \.self) { tab in
+                        Text(tab.rawValue).tag(tab)
                     }
-
-                    Toggle(isOn: Binding(
-                        get: { showTrackpad },
-                        set: { newVal in
-                            hapticLight.impactOccurred()
-                            showTrackpad = newVal
-                            if newVal { showControlsSheet = false }
-                        }
-                    )) {
-                        Label("虚拟触控板（指针 · 悬停 · 右键 · 滚轮）", systemImage: "cursorarrow.motionlines")
-                    }
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            shortcutButton("Esc") { webController.sendKey("Escape") }
-                            shortcutButton("Tab") { webController.sendKey("Tab") }
-                            shortcutButton("Enter") { webController.sendKey("Enter") }
-                            shortcutButton("⌘C") { webController.sendKey("c", ctrl: true, meta: true) }
-                            shortcutButton("⌘V") { webController.sendKey("v", ctrl: true, meta: true) }
-                            shortcutButton("⌘K") { webController.sendKey("k", ctrl: true, meta: true) }
-                        }
-                        .padding(.vertical, 4)
-                    }
-                } header: {
-                    Text("快捷操控")
                 }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.top, 4)
+                .padding(.bottom, 10)
 
-                // Adaptive iPhone Layout Modes
-                Section {
-                    Picker("布局模式", selection: Binding(
-                        get: { webController.viewMode },
-                        set: { mode in
-                            hapticLight.impactOccurred()
-                            webController.setViewMode(mode)
-                            var updated = profile
-                            updated.layoutMode = mode
-                            onUpdateProfile(updated)
-                        }
-                    )) {
-                        Text("智能并排").tag("smart")
-                        Text("宽屏").tag("wide")
-                        Text("完整 PC").tag("desktop")
-                        Text("1:1").tag("native")
-                    }
-                    .pickerStyle(.segmented)
+                List {
+                    switch controlTab {
+                    case .controls:
+                        // 2x2 Control Center Quick Action Tiles
+                        Section {
+                            LazyVGrid(
+                                columns: [
+                                    GridItem(.flexible(), spacing: 10),
+                                    GridItem(.flexible(), spacing: 10),
+                                ],
+                                spacing: 10
+                            ) {
+                                controlTile(
+                                    title: "侧边栏",
+                                    subtitle: webController.sidebarOpen ? "点击收起" : "点击展开",
+                                    icon: "sidebar.left",
+                                    isActive: webController.sidebarOpen
+                                ) {
+                                    hapticLight.impactOccurred()
+                                    webController.toggleSidebar()
+                                    showControlsSheet = false
+                                }
 
-                    if webController.viewMode == "desktop" || webController.viewMode == "native" {
-                        Picker("PC 宽度", selection: Binding(
-                            get: { webController.viewportWidth },
-                            set: { w in
-                                hapticLight.impactOccurred()
-                                webController.setViewportWidth(w)
-                                var updated = profile
-                                updated.desktopWidth = w
-                                updated.layoutMode = "desktop"
-                                onUpdateProfile(updated)
+                                controlTile(
+                                    title: "虚拟触控板",
+                                    subtitle: showTrackpad ? "已开启" : "指针 · 右键",
+                                    icon: "cursorarrow.motionlines",
+                                    isActive: showTrackpad
+                                ) {
+                                    hapticLight.impactOccurred()
+                                    showTrackpad.toggle()
+                                    if showTrackpad { showControlsSheet = false }
+                                }
+
+                                controlTile(
+                                    title: "刷新页面",
+                                    subtitle: "重新加载",
+                                    icon: "arrow.clockwise",
+                                    isActive: false
+                                ) {
+                                    hapticLight.impactOccurred()
+                                    webController.reload()
+                                    showControlsSheet = false
+                                }
+
+                                controlTile(
+                                    title: "主机列表",
+                                    subtitle: "返回首页",
+                                    icon: "rectangle.stack",
+                                    isActive: false
+                                ) {
+                                    hapticLight.impactOccurred()
+                                    showControlsSheet = false
+                                    onExit()
+                                }
                             }
-                        )) {
-                            ForEach(widthPresets, id: \.self) { w in
-                                Text("\(w)").tag(w)
+                            .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+                            .listRowBackground(Color.clear)
+                        }
+
+                        // Compact Shortcut Keys
+                        Section("快捷键") {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    shortcutButton("Esc") { webController.sendKey("Escape") }
+                                    shortcutButton("Tab") { webController.sendKey("Tab") }
+                                    shortcutButton("Enter") { webController.sendKey("Enter") }
+                                    shortcutButton("⌘C") { webController.sendKey("c", ctrl: true, meta: true) }
+                                    shortcutButton("⌘V") { webController.sendKey("v", ctrl: true, meta: true) }
+                                    shortcutButton("⌘K") { webController.sendKey("k", ctrl: true, meta: true) }
+                                    if webController.canGoBack {
+                                        shortcutButton("←") { webController.goBack() }
+                                    }
+                                    if webController.canGoForward {
+                                        shortcutButton("→") { webController.goForward() }
+                                    }
+                                }
+                                .padding(.vertical, 2)
                             }
                         }
-                        .pickerStyle(.segmented)
-                    }
-                } header: {
-                    Text("视图比例")
-                } footer: {
-                    Text("\(deviceLabel) · \(isLandscape ? "横屏双栏" : "竖屏抽屉") \(webController.effectiveWidth)px (\(pct)%)。左边缘右滑呼出侧栏，右边缘左滑呼出本面板。")
-                }
 
-                // Control Handle & Display Settings
-                Section("控制钮与体验") {
-                    Toggle(isOn: $autoCollapseOnInput) {
-                        Label("打字时自动收起侧栏（放大阅读）", systemImage: "keyboard.chevron.compact.down")
-                    }
+                        // Compact View Scale Picker
+                        Section("视图比例") {
+                            Picker("布局模式", selection: Binding(
+                                get: { webController.viewMode },
+                                set: { mode in
+                                    hapticLight.impactOccurred()
+                                    webController.setViewMode(mode)
+                                    var updated = profile
+                                    updated.layoutMode = mode
+                                    onUpdateProfile(updated)
+                                }
+                            )) {
+                                Text("智能").tag("smart")
+                                Text("宽屏").tag("wide")
+                                Text("PC").tag("desktop")
+                                Text("1:1").tag("native")
+                            }
+                            .pickerStyle(.segmented)
 
-                    Picker("悬浮控制钮", selection: $handleStyle) {
-                        Text("隐藏(右滑呼出)").tag("hidden")
-                        Text("贴边拉耳").tag("edge")
-                        Text("悬浮圆点").tag("dot")
-                    }
-                    .pickerStyle(.segmented)
-
-                    if handleStyle != "hidden" {
-                        Picker("停靠角落", selection: Binding(
-                            get: { currentCornerTag() },
-                            set: { applyCornerTag($0) }
-                        )) {
-                            Text("左上").tag("tl")
-                            Text("右上").tag("tr")
-                            Text("左下").tag("bl")
-                            Text("右下").tag("br")
+                            if webController.viewMode == "desktop" || webController.viewMode == "native" {
+                                Picker("PC 宽度", selection: Binding(
+                                    get: { webController.viewportWidth },
+                                    set: { w in
+                                        hapticLight.impactOccurred()
+                                        webController.setViewportWidth(w)
+                                        var updated = profile
+                                        updated.desktopWidth = w
+                                        updated.layoutMode = "desktop"
+                                        onUpdateProfile(updated)
+                                    }
+                                )) {
+                                    ForEach(widthPresets, id: \.self) { w in
+                                        Text("\(w)").tag(w)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                            }
                         }
-                        .pickerStyle(.segmented)
-                    }
 
-                    Toggle(isOn: $keepScreenAwake) {
-                        Label("保持屏幕常亮", systemImage: "sun.max")
+                    case .network:
+                        // Current Host Endpoints (1-tap live switching with automatic cookie sync)
+                        if !profile.endpoints.isEmpty {
+                            Section {
+                                let currentNorm = ServerURLHelper.normalize(entryUrl.absoluteString).lowercased()
+                                ForEach(Array(profile.endpoints.enumerated()), id: \.offset) { idx, ep in
+                                    let isCurrent = ep.lowercased() == currentNorm
+                                    let epStatus = store.status(for: profile, endpoint: ep)
+                                    Button {
+                                        guard !isCurrent, let targetUrl = URL(string: ep) else { return }
+                                        hapticLight.impactOccurred()
+                                        showControlsSheet = false
+                                        onSwitchEndpoint(targetUrl)
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: isCurrent ? "checkmark.circle.fill" : "circle")
+                                                .foregroundStyle(isCurrent ? Color.accentColor : Color.secondary.opacity(0.45))
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(ServerProfile.displayHost(for: ep))
+                                                    .font(.subheadline.monospaced().weight(isCurrent ? .semibold : .regular))
+                                                    .foregroundStyle(.primary)
+                                                    .lineLimit(1)
+                                                    .truncationMode(.middle)
+                                                Text(idx == 0 ? "主地址" : "备用地址 \(idx)")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            Spacer()
+                                            switch epStatus {
+                                            case .online(let ms):
+                                                Text("\(ms) ms")
+                                                    .font(.caption2.monospacedDigit().weight(.semibold))
+                                                    .foregroundStyle(.green)
+                                            case .checking:
+                                                ProgressView().controlSize(.mini)
+                                            case .offline(let reason):
+                                                Text(reason)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.red)
+                                            case .unknown:
+                                                EmptyView()
+                                            }
+                                        }
+                                    }
+                                }
+                            } header: {
+                                HStack {
+                                    Text("当前主机线路（免重登）")
+                                    Spacer()
+                                    Button("测速") {
+                                        Task { await store.ping(profile) }
+                                    }
+                                    .font(.caption.weight(.medium))
+                                    .textCase(nil)
+                                }
+                            }
+                        }
+
+                        // Quick Switch to Other PCs without returning home
+                        let otherHosts = store.profiles.filter { $0.id != profile.id }
+                        if !otherHosts.isEmpty {
+                            Section("切换其他主机") {
+                                ForEach(otherHosts) { other in
+                                    let st = store.reachability[other.id] ?? .unknown
+                                    Button {
+                                        guard let targetUrl = store.bestOnlineURL(for: other) else { return }
+                                        hapticLight.impactOccurred()
+                                        showControlsSheet = false
+                                        onSwitchHost(other, targetUrl)
+                                    } label: {
+                                        HStack {
+                                            Label(other.name, systemImage: "desktopcomputer")
+                                                .foregroundStyle(.primary)
+                                            Spacer()
+                                            switch st {
+                                            case .online:
+                                                Text("PASS")
+                                                    .font(.caption2.weight(.bold))
+                                                    .foregroundStyle(.green)
+                                            case .checking:
+                                                ProgressView().controlSize(.mini)
+                                            case .offline(let r):
+                                                Text(r)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.red)
+                                            case .unknown:
+                                                EmptyView()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Section {
+                            Button(role: .destructive) {
+                                showControlsSheet = false
+                                webController.logout(profile: profile)
+                            } label: {
+                                Label("退出当前登录", systemImage: "rectangle.portrait.and.arrow.right")
+                            }
+                        }
+
+                    case .settings:
+                        Section {
+                            Toggle(isOn: $autoCollapseOnInput) {
+                                Label("打字自动收起侧栏", systemImage: "keyboard.chevron.compact.down")
+                            }
+
+                            Toggle(isOn: $keepScreenAwake) {
+                                Label("保持屏幕常亮", systemImage: "sun.max")
+                            }
+
+                            Picker(selection: $handleStyle) {
+                                Text("隐藏（右边缘左滑）").tag("hidden")
+                                Text("贴边拉耳").tag("edge")
+                                Text("悬浮圆点").tag("dot")
+                            } label: {
+                                Label("悬浮控制钮", systemImage: "circle.circle")
+                            }
+
+                            if handleStyle != "hidden" {
+                                Picker(selection: Binding(
+                                    get: { currentCornerTag() },
+                                    set: { applyCornerTag($0) }
+                                )) {
+                                    Text("左上").tag("tl")
+                                    Text("右上").tag("tr")
+                                    Text("左下").tag("bl")
+                                    Text("右下").tag("br")
+                                } label: {
+                                    Label("停靠角落", systemImage: "rectangle.inset.topright.filled")
+                                }
+                            }
+                        } header: {
+                            Text("体验与显示")
+                        } footer: {
+                            Text("\(deviceLabel) · \(isLandscape ? "横屏双栏" : "竖屏抽屉") · \(webController.effectiveWidth)px (\(pct)%)")
+                        }
                     }
                 }
-
-                // Host & Session Actions
-                Section {
-                    Button {
-                        showControlsSheet = false
-                        onExit()
-                    } label: {
-                        Label("切换 PC 主机", systemImage: "rectangle.stack")
-                    }
-
-                    Button(role: .destructive) {
-                        showControlsSheet = false
-                        webController.logout()
-                    } label: {
-                        Label("退出当前登录", systemImage: "rectangle.portrait.and.arrow.right")
-                    }
-                }
+                .listStyle(.insetGrouped)
             }
-            .listStyle(.insetGrouped)
+            .background(Color(.systemGroupedBackground))
             .navigationTitle(profile.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItemGroup(placement: .topBarLeading) {
-                    Button {
-                        webController.goBack()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                    }
-                    .disabled(!webController.canGoBack)
-
-                    Button {
-                        webController.goForward()
-                    } label: {
-                        Image(systemName: "chevron.right")
-                    }
-                    .disabled(!webController.canGoForward)
-
-                    Button {
-                        webController.reload()
-                        showControlsSheet = false
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                }
-
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") {
                         showControlsSheet = false
@@ -435,6 +675,46 @@ struct WorkspaceView: View {
                 }
             }
         }
+    }
+
+    private func controlTile(
+        title: String,
+        subtitle: String,
+        icon: String,
+        isActive: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(isActive ? Color.accentColor : Color.primary)
+                    .frame(width: 28)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: 58)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(isActive ? Color.accentColor.opacity(0.14) : Color(.secondarySystemGroupedBackground))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(isActive ? Color.accentColor.opacity(0.35) : Color.primary.opacity(0.06), lineWidth: 0.75)
+            )
+        }
+        .buttonStyle(.plain)
     }
 
     private func shortcutButton(_ title: String, action: @escaping () -> Void) -> some View {

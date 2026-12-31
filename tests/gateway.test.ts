@@ -760,5 +760,39 @@ describe('DSH Remote Mirror single-port HTTPS + WS gateway', () => {
     expect(qrRes.status).toBe(303);
     const sessionsAfterQr = authStore.listSessions();
     expect(sessionsAfterQr.some((s) => s.label === 'iPhone 16 Pro Max (iOS 26)')).toBe(true);
+
+    // 8. Cross-endpoint session handoff: authenticated POST /__auth/handoff mints single-use 30s token
+    const qrCookie = (Array.isArray(qrRes.headers['set-cookie'])
+      ? qrRes.headers['set-cookie'][0]
+      : qrRes.headers['set-cookie'] || ''
+    ).split(';')[0];
+    const unauthHandoff = await httpsRequest(gwPort, '/__auth/handoff', { method: 'POST' });
+    expect(unauthHandoff.status).toBe(401);
+
+    const mintedRes = await httpsRequest(gwPort, '/__auth/handoff', {
+      method: 'POST',
+      headers: { cookie: qrCookie },
+    });
+    expect(mintedRes.status).toBe(200);
+    const mintedData = JSON.parse(mintedRes.body) as { ok: boolean; token: string };
+    expect(mintedData.ok).toBe(true);
+    expect(typeof mintedData.token).toBe('string');
+
+    // First redemption succeeds with 303 to safe next path and sets the session cookie
+    const redeem1 = await httpsRequest(
+      gwPort,
+      `/__auth/handoff?t=${encodeURIComponent(mintedData.token)}&next=${encodeURIComponent('/chat')}`,
+    );
+    expect(redeem1.status).toBe(303);
+    expect(redeem1.headers.location).toBe('/chat');
+    expect(String(redeem1.headers['set-cookie'] || '')).toContain('__dsh_rm_sess=');
+
+    // Replay of the same handoff token must fail (redirect back to login)
+    const redeemReplay = await httpsRequest(
+      gwPort,
+      `/__auth/handoff?t=${encodeURIComponent(mintedData.token)}&next=%2F`,
+    );
+    expect(redeemReplay.status).toBe(303);
+    expect(String(redeemReplay.headers.location || '')).toContain('/__auth/login');
   });
 });

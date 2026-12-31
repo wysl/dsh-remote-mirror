@@ -23,6 +23,16 @@ const MAX_PIN_ATTEMPTS_PER_TICKET = 5;
 const MAX_RATE_LIMIT_ENTRIES = 5000;
 const LOCKOUT_WINDOW_MS = 10 * 60 * 1000;
 const PAIRING_TTL_MS = 5 * 60 * 1000;
+const HANDOFF_TTL_MS = 30 * 1000;
+const MAX_HANDOFF_TOKENS = 128;
+
+interface HandoffEntry {
+  tokenHash: string;
+  sessionId: string;
+  cookieValue: string;
+  expiresAt: number;
+  used: boolean;
+}
 
 interface RateEntry {
   failures: number;
@@ -42,6 +52,7 @@ export class AuthStore {
   private readonly filePath: string;
   private state: PersistedAuthStateExtended;
   private readonly pairingTickets = new Map<string, InternalPairingTicket>();
+  private readonly handoffTokens = new Map<string, HandoffEntry>();
   private readonly rateLimits = new Map<string, RateEntry>();
 
   constructor(dataDir = DEFAULT_DATA_DIR) {
@@ -340,9 +351,56 @@ export class AuthStore {
     return this.state.sessions.map(({ tokenHash: _omit, ...rest }) => rest);
   }
 
+  createHandoffToken(cookieValue: string): { token: string; expiresAt: number } | null {
+    const session = this.validateSessionCookie(cookieValue);
+    if (!session) return null;
+    this.pruneHandoffTokens();
+    if (this.handoffTokens.size >= MAX_HANDOFF_TOKENS) {
+      const oldest = this.handoffTokens.keys().next().value;
+      if (oldest !== undefined) this.handoffTokens.delete(oldest);
+    }
+    const token = randomToken(32);
+    const tokenHash = sha256Hex(token);
+    const expiresAt = Date.now() + HANDOFF_TTL_MS;
+    this.handoffTokens.set(tokenHash, {
+      tokenHash,
+      sessionId: session.id,
+      cookieValue,
+      expiresAt,
+      used: false,
+    });
+    return { token, expiresAt };
+  }
+
+  redeemHandoffToken(token: string, ip?: string): { cookieValue: string; session: DeviceSession } | null {
+    if (!token) return null;
+    this.pruneHandoffTokens();
+    const tokenHash = sha256Hex(token);
+    const entry = this.handoffTokens.get(tokenHash);
+    if (!entry || entry.used || entry.expiresAt <= Date.now()) {
+      return null;
+    }
+    entry.used = true;
+    this.handoffTokens.delete(tokenHash);
+
+    const session = this.validateSessionCookie(entry.cookieValue);
+    if (!session || session.id !== entry.sessionId) {
+      return null;
+    }
+    if (ip) {
+      session.ip = ip;
+      session.lastSeenAt = Date.now();
+      this.save();
+    }
+    return { cookieValue: entry.cookieValue, session };
+  }
+
   revokeSession(sessionId: string): boolean {
     const before = this.state.sessions.length;
     this.state.sessions = this.state.sessions.filter((item) => item.id !== sessionId);
+    for (const [k, h] of this.handoffTokens.entries()) {
+      if (h.sessionId === sessionId) this.handoffTokens.delete(k);
+    }
     if (this.state.sessions.length !== before) {
       this.save();
       return true;
@@ -353,8 +411,18 @@ export class AuthStore {
   revokeAllSessions(): number {
     const count = this.state.sessions.length;
     this.state.sessions = [];
+    this.handoffTokens.clear();
     this.save();
     return count;
+  }
+
+  private pruneHandoffTokens(): void {
+    const now = Date.now();
+    for (const [k, entry] of this.handoffTokens.entries()) {
+      if (entry.used || entry.expiresAt <= now) {
+        this.handoffTokens.delete(k);
+      }
+    }
   }
 
   private prunePairingTickets(): void {

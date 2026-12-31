@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import WebKit
 
 struct ServerProfile: Identifiable, Codable, Hashable {
     var id: UUID = UUID()
@@ -135,9 +136,17 @@ enum ServerURLHelper {
     }
 }
 
-private final class PingSessionDelegate: NSObject, URLSessionDelegate {
+private final class PingSessionDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
     private let targetHost: String?
     private let allowSelfSigned: Bool
+    private let lock = NSLock()
+    private var _certMismatch = false
+
+    var didDetectCertMismatch: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _certMismatch
+    }
 
     init(targetHost: String?, allowSelfSigned: Bool) {
         self.targetHost = targetHost?.lowercased()
@@ -155,7 +164,17 @@ private final class PingSessionDelegate: NSObject, URLSessionDelegate {
            let host = targetHost,
            space.host.lowercased() == host,
            let trust = space.serverTrust {
-            completionHandler(.useCredential, URLCredential(trust: trust))
+            switch CertificatePinStore.shared.evaluateAndPin(trust: trust, host: space.host, port: space.port) {
+            case .trusted:
+                completionHandler(.useCredential, URLCredential(trust: trust))
+            case .mismatch:
+                lock.lock()
+                _certMismatch = true
+                lock.unlock()
+                completionHandler(.cancelAuthenticationChallenge, nil)
+            case .unavailable:
+                completionHandler(.performDefaultHandling, nil)
+            }
             return
         }
         completionHandler(.performDefaultHandling, nil)
@@ -240,6 +259,7 @@ final class ServerStore: ObservableObject {
         profiles.removeAll { $0.id == profile.id }
         reachability.removeValue(forKey: profile.id)
         endpointReachability.removeValue(forKey: profile.id)
+        CertificatePinStore.shared.clearPins(for: profile)
         save()
     }
 
@@ -351,6 +371,9 @@ final class ServerStore: ObservableObject {
             }
             return .offline(reason: "响应异常")
         } catch let err as URLError {
+            if delegate.didDetectCertMismatch {
+                return .offline(reason: "证书指纹变化")
+            }
             switch err.code {
             case .serverCertificateUntrusted, .secureConnectionFailed, .serverCertificateHasUnknownRoot:
                 return .offline(reason: "证书未信任")
@@ -362,7 +385,90 @@ final class ServerStore: ObservableObject {
                 return .offline(reason: err.localizedDescription)
             }
         } catch {
+            if delegate.didDetectCertMismatch {
+                return .offline(reason: "证书指纹变化")
+            }
             return .offline(reason: error.localizedDescription)
+        }
+    }
+
+    /// Replicates an existing valid `__dsh_rm_sess` cookie from another endpoint of the SAME host profile
+    /// onto `targetUrl` so switching between LAN IP, VPN IP, and public domain on the same PC requires
+    /// zero re-login (even when the original LAN IP is no longer reachable).
+    @MainActor
+    static func syncSessionCookie(for profile: ServerProfile, targetUrl: URL) async {
+        guard let targetHost = targetUrl.host?.lowercased(), !targetHost.isEmpty else { return }
+        let cookieStore = WKWebsiteDataStore.default().httpCookieStore
+        let cookies: [HTTPCookie] = await withCheckedContinuation { cont in
+            cookieStore.getAllCookies { list in
+                cont.resume(returning: list)
+            }
+        }
+        let now = Date()
+
+        // Already has a non-expired session cookie on the target host
+        let alreadyPresent = cookies.contains { c in
+            c.name == "__dsh_rm_sess" &&
+            !c.value.isEmpty &&
+            c.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased() == targetHost &&
+            (c.expiresDate == nil || c.expiresDate! > now)
+        }
+        if alreadyPresent { return }
+
+        // Look for an unexpired session cookie from any sibling endpoint configured on the SAME host card
+        let siblingHosts = Set(profile.endpoints.compactMap { URL(string: $0)?.host?.lowercased() })
+        guard let donor = cookies.first(where: { c in
+            c.name == "__dsh_rm_sess" &&
+            !c.value.isEmpty &&
+            siblingHosts.contains(c.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()) &&
+            (c.expiresDate == nil || c.expiresDate! > now)
+        }) else {
+            return
+        }
+
+        var props: [HTTPCookiePropertyKey: Any] = [
+            .name: "__dsh_rm_sess",
+            .value: donor.value,
+            .domain: targetHost,
+            .path: "/",
+            HTTPCookiePropertyKey("HttpOnly"): "TRUE",
+            .sameSitePolicy: HTTPCookieStringPolicy.sameSiteLax,
+        ]
+        if targetUrl.scheme?.lowercased() == "https" {
+            props[.secure] = "TRUE"
+        }
+        if let exp = donor.expiresDate {
+            props[.expires] = exp
+        }
+        if let cloned = HTTPCookie(properties: props) {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                cookieStore.setCookie(cloned) {
+                    cont.resume()
+                }
+            }
+        }
+    }
+
+    /// Removes `__dsh_rm_sess` cookies across ALL endpoints of `profile` on explicit logout.
+    @MainActor
+    static func clearSessionCookies(for profile: ServerProfile) async {
+        let hosts = Set(profile.endpoints.compactMap { URL(string: $0)?.host?.lowercased() })
+        guard !hosts.isEmpty else { return }
+        let cookieStore = WKWebsiteDataStore.default().httpCookieStore
+        let cookies: [HTTPCookie] = await withCheckedContinuation { cont in
+            cookieStore.getAllCookies { list in
+                cont.resume(returning: list)
+            }
+        }
+        for c in cookies where c.name == "__dsh_rm_sess" {
+            let domain = c.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+            if hosts.contains(domain) {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    cookieStore.delete(c) {
+                        cont.resume()
+                    }
+                }
+            }
         }
     }
 }
