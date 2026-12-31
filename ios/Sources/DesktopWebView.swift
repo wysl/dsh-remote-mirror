@@ -491,7 +491,7 @@ struct DesktopWebView: UIViewRepresentable {
           screenHeightPt: \(Int(initH)),
           deviceTier: '\(escapedTier)',
           deviceName: '\(escapedDeviceName)',
-          version: '0.4.8'
+          version: '0.4.9'
         };
         (function () {
           if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && !CSS.__dshRmPatchedOverflowAnchor) {

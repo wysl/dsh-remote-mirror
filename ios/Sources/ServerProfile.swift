@@ -234,19 +234,51 @@ final class ServerStore: ObservableObject {
         save()
     }
 
-    func upsertFromQR(baseUrl: String, suggestedName: String, isLocal: Bool) -> ServerProfile {
+    func upsertFromQR(baseUrl: String, extraUrls: [String] = [], suggestedName: String, isLocal: Bool) -> ServerProfile {
         let normalized = ServerURLHelper.normalize(baseUrl)
+        let normalizedExtras = extraUrls
+            .map { ServerURLHelper.normalize($0) }
+            .filter { !$0.isEmpty && $0.caseInsensitiveCompare(normalized) != .orderedSame }
+        let incomingAll = [normalized] + normalizedExtras
+
         if var existing = profiles.first(where: { profile in
-            profile.endpoints.contains { $0.caseInsensitiveCompare(normalized) == .orderedSame }
+            profile.endpoints.contains { ep in
+                incomingAll.contains { $0.caseInsensitiveCompare(ep) == .orderedSame }
+            }
         }) {
+            // Merge any newly discovered addresses up to 3 total endpoints
+            var merged = existing.endpoints
+            var seen = Set(merged.map { $0.lowercased() })
+            for ep in incomingAll where merged.count < 3 {
+                if !seen.contains(ep.lowercased()) {
+                    seen.insert(ep.lowercased())
+                    merged.append(ep)
+                }
+            }
+            if let first = merged.first {
+                existing.urlString = first
+                existing.extraUrls = Array(merged.dropFirst().prefix(2))
+            }
             existing.lastConnectedAt = Date()
             upsert(existing)
             return existing
         }
+
+        var dedupExtras: [String] = []
+        var seen = Set<String>([normalized.lowercased()])
+        for ep in normalizedExtras where dedupExtras.count < 2 {
+            if !seen.contains(ep.lowercased()) {
+                seen.insert(ep.lowercased())
+                dedupExtras.append(ep)
+            }
+        }
+
+        let anyLocal = isLocal || dedupExtras.contains { ServerURLHelper.isLikelyLocalHost(URL(string: $0)?.host) }
         let created = ServerProfile(
             name: suggestedName,
             urlString: normalized,
-            allowSelfSigned: isLocal,
+            extraUrls: dedupExtras,
+            allowSelfSigned: anyLocal,
             desktopWidth: 1366,
             keepScreenAwake: true,
             lastConnectedAt: Date()

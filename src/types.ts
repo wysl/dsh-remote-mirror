@@ -1,4 +1,30 @@
 export type TlsMode = 'self-signed' | 'custom' | 'http';
+export type NotifyProvider = 'bark' | 'feishu' | 'wecom' | 'webhook';
+
+export interface NotifyConfig {
+  enabled: boolean;
+  provider: NotifyProvider;
+  /** Bark server/device URL (e.g. https://api.day.app/<key>) or Feishu / WeCom / Custom Webhook URL */
+  url: string;
+  /** Optional Feishu signing secret or Custom Webhook Bearer token */
+  secret?: string;
+  /** Push when a top-level task completes */
+  onCompleted: boolean;
+  /** Push when a top-level task fails or is interrupted */
+  onFailed: boolean;
+  /** Push when an agent waits for human approval / confirmation */
+  onApproval: boolean;
+  /** Minimum turn duration (seconds) before notifying on completion (0 = always) */
+  minDurationSec: number;
+  /** Optional URL to open when tapping notification (e.g. Bark click url) */
+  clickUrl?: string;
+}
+
+export interface NotifyRuntimeStatus {
+  lastSentAt: number | null;
+  lastEvent: string | null;
+  lastError: string | null;
+}
 
 export interface GatewayConfig {
   enabled: boolean;
@@ -28,6 +54,8 @@ export interface GatewayConfig {
   dataDir?: string;
   /** Optional explicit upstream URL (for standalone mode or tests) */
   upstreamUrl?: string;
+  /** Optional mobile push notifications for long task completion / approval requests */
+  notify?: NotifyConfig;
 }
 
 export interface DeviceSession {

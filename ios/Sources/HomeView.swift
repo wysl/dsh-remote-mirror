@@ -2,6 +2,7 @@ import SwiftUI
 
 struct HomeView: View {
     @ObservedObject var store: ServerStore
+    @Binding var openScannerRequest: Bool
     let onConnect: (ServerProfile, URL) -> Void
 
     @AppStorage("dsh_rm_auto_connect_last") private var autoConnectLast: Bool = false
@@ -47,15 +48,29 @@ struct HomeView: View {
         .onAppear {
             store.pingAll()
             Task { await updateChecker.autoCheckOnce() }
+            if openScannerRequest {
+                openScannerRequest = false
+                showScanner = true
+            }
+        }
+        .onChange(of: openScannerRequest) { _, requested in
+            if requested {
+                openScannerRequest = false
+                showScanner = true
+            }
         }
         .sheet(isPresented: $showScanner) {
             QRScannerSheet { result in
-                let friendlyName = result.isLocalHost ? "我的 PC（局域网）" : result.suggestedName
+                let friendlyName = result.suggestedName.isEmpty
+                    ? (result.isLocalHost ? "我的 PC（局域网）" : "我的 PC")
+                    : result.suggestedName
                 let saved = store.upsertFromQR(
                     baseUrl: result.baseUrl,
+                    extraUrls: result.extraUrls,
                     suggestedName: friendlyName,
                     isLocal: result.isLocalHost
                 )
+                Task { await store.ping(saved) }
                 var connectUrl = result.rawUrl
                 if var comps = URLComponents(url: result.rawUrl, resolvingAgainstBaseURL: false),
                    comps.path.hasPrefix("/__auth/pair") {

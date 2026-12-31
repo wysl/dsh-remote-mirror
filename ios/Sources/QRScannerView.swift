@@ -4,6 +4,7 @@ import SwiftUI
 struct ScannedQRResult {
     let rawUrl: URL
     let baseUrl: String
+    let extraUrls: [String]
     let suggestedName: String
     let isLocalHost: Bool
 }
@@ -114,11 +115,37 @@ struct QRScannerSheet: View {
         generator.notificationOccurred(.success)
         let baseUrl = ServerURLHelper.extractBaseURL(from: url)
         let isLocal = ServerURLHelper.isLikelyLocalHost(host)
+
+        // Parse optional bundled extra endpoints (?alts=url1,url2) & PC hostname (?host=My-PC)
+        let comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        let rawAlts = comps?.queryItems?.first(where: { $0.name == "alts" })?.value ?? ""
+        var extraUrls: [String] = []
+        var seen = Set<String>([ServerURLHelper.normalize(baseUrl).lowercased()])
+        for part in rawAlts.split(separator: ",") {
+            let norm = ServerURLHelper.normalize(String(part))
+            guard !norm.isEmpty,
+                  let parsed = URL(string: norm),
+                  let sch = parsed.scheme?.lowercased(),
+                  (sch == "https" || sch == "http"),
+                  parsed.host != nil else { continue }
+            let key = norm.lowercased()
+            if !seen.contains(key) {
+                seen.insert(key)
+                extraUrls.append(norm)
+            }
+            if extraUrls.count >= 2 { break }
+        }
+
+        let hostHint = comps?.queryItems?.first(where: { $0.name == "host" })?.value?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let suggestedName = hostHint.isEmpty ? host : String(hostHint.prefix(48))
+
         onScanned(
             ScannedQRResult(
                 rawUrl: url,
                 baseUrl: baseUrl,
-                suggestedName: host,
+                extraUrls: extraUrls,
+                suggestedName: suggestedName,
                 isLocalHost: isLocal
             )
         )

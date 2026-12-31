@@ -11,6 +11,7 @@ import { AuthStore } from '../src/security/state.js';
 import { DshUpstreamResolver } from '../src/gateway/dsh-upstream.js';
 import { RemoteMirrorGateway } from '../src/gateway/server.js';
 import { normalizeConfig } from '../src/index.js';
+import { buildProviderRequest, normalizeNotifyConfig, TaskNotificationWatcher } from '../src/notify/webhook.js';
 
 function httpsRequest(
   port: number,
@@ -794,5 +795,100 @@ describe('DSH Remote Mirror single-port HTTPS + WS gateway', () => {
     );
     expect(redeemReplay.status).toBe(303);
     expect(String(redeemReplay.headers.location || '')).toContain('/__auth/login');
+  });
+
+  it('dispatches Bark, Feishu (signed), WeCom, and custom webhook notifications for tasks and approvals', async () => {
+    const samplePayload = {
+      kind: 'completed' as const,
+      status: 'completed',
+      title: '任务已完成 · 重构网关',
+      body: '所有测试已通过',
+      host: 'Test-PC',
+      sessionId: 'sess-1',
+      sessionTitle: '重构网关',
+      durationSec: 42,
+      timestamp: '2026-12-31T00:00:00.000Z',
+    };
+
+    // 1. Bark payload formatting
+    const barkReq = buildProviderRequest(
+      normalizeNotifyConfig({ enabled: true, provider: 'bark', url: 'https://api.day.app/testkey' }),
+      samplePayload,
+    );
+    const barkJson = JSON.parse(barkReq.body) as Record<string, unknown>;
+    expect(barkJson.title).toBe(samplePayload.title);
+    expect(barkJson.group).toBe('DSH Remote');
+
+    // 2. Feishu signed webhook formatting
+    const feishuReq = buildProviderRequest(
+      normalizeNotifyConfig({
+        enabled: true,
+        provider: 'feishu',
+        url: 'https://open.feishu.cn/open-apis/bot/v2/hook/abc',
+        secret: 'my-secret',
+      }),
+      samplePayload,
+    );
+    const feishuJson = JSON.parse(feishuReq.body) as Record<string, unknown>;
+    expect(feishuJson.msg_type).toBe('post');
+    expect(typeof feishuJson.sign).toBe('string');
+    expect(typeof feishuJson.timestamp).toBe('string');
+
+    // 3. WeCom markdown formatting
+    const wecomReq = buildProviderRequest(
+      normalizeNotifyConfig({
+        enabled: true,
+        provider: 'wecom',
+        url: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xyz',
+      }),
+      samplePayload,
+    );
+    const wecomJson = JSON.parse(wecomReq.body) as { msgtype: string; markdown: { content: string } };
+    expect(wecomJson.msgtype).toBe('markdown');
+    expect(wecomJson.markdown.content).toContain('Test-PC');
+
+    // 4. Watcher dispatches approval immediately (deduped) and skips subagents
+    const sent: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      sent.push({ url: String(url), body: JSON.parse(String(init?.body || '{}')) as Record<string, unknown> });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const watcher = new TaskNotificationWatcher(
+      normalizeNotifyConfig({
+        enabled: true,
+        provider: 'webhook',
+        url: 'https://hooks.example.test/notify',
+        secret: 'tok-123',
+        minDurationSec: 0,
+      }),
+      { hostLabel: 'Lab-PC', fetchImpl: mockFetch },
+    );
+
+    try {
+      // Subagent must be ignored
+      watcher.handleSessionEvent(
+        { id: 'sub-1', header: { origin: 'subagent', title: 'Sub' } },
+        { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+      );
+
+      // Waiting approval fires immediately and deduplicates within 15s
+      watcher.handleAgentStatus({
+        agent: { id: 'a1', session: { id: 'main-1', header: { title: '部署生产' } } },
+        status: 'waiting_approval',
+      });
+      watcher.handleAgentStatus({
+        agent: { id: 'a1', session: { id: 'main-1', header: { title: '部署生产' } } },
+        status: 'waiting_approval',
+      });
+
+      await new Promise((r) => setTimeout(r, 50));
+      expect(sent.length).toBe(1);
+      expect(sent[0].body.kind).toBe('approval');
+      expect(sent[0].body.sessionTitle).toBe('部署生产');
+      expect(watcher.getRuntimeStatus().lastEvent).toBe('approval:waiting_approval');
+    } finally {
+      watcher.dispose();
+    }
   });
 });

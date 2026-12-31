@@ -71,7 +71,7 @@ declare global {
     desktopViewportWidth: window.__DSH_NATIVE_APP__?.desktopWidth || 1366,
     healthPath: '/__dsh_remote/health',
     logoutPath: '/__auth/logout',
-    version: '0.4.8',
+    version: '0.4.9',
   };
 
   const STORAGE_KEY = 'dsh_rm_prefs_v3';

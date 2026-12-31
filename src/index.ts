@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import QRCode from 'qrcode';
@@ -6,6 +7,7 @@ import type { GatewayConfig, TlsMode } from './types.js';
 import { AuthStore, DEFAULT_DATA_DIR } from './security/state.js';
 import { DshUpstreamResolver } from './gateway/dsh-upstream.js';
 import { RemoteMirrorGateway } from './gateway/server.js';
+import { normalizeNotifyConfig, TaskNotificationWatcher } from './notify/webhook.js';
 
 export const name = '@wysl/dsh-remote-mirror';
 
@@ -23,7 +25,7 @@ interface CordisContextLike {
     }) => () => void;
   };
   inject?: (deps: string[], callback: (subCtx: CordisContextLike) => void) => void;
-  on?: (event: string, listener: () => void | Promise<void>) => void;
+  on?: (event: string, listener: (...args: any[]) => void | Promise<void>) => (() => void) | void;
   effect?: (fn: () => (() => void) | void, label?: string) => void;
   get?: (name: string, strict?: boolean) => unknown;
   emit?: (...args: unknown[]) => void;
@@ -74,6 +76,7 @@ export function normalizeConfig(raw: Record<string, unknown> = {}): GatewayConfi
     sessionTtlDays: Number.isFinite(sessionTtlDays) && sessionTtlDays >= 1 && sessionTtlDays <= 365 ? Math.floor(sessionTtlDays) : 30,
     dataDir: typeof raw.dataDir === 'string' && raw.dataDir.trim() ? raw.dataDir.trim() : DEFAULT_DATA_DIR,
     upstreamUrl: typeof raw.upstreamUrl === 'string' && raw.upstreamUrl.trim() ? raw.upstreamUrl.trim() : undefined,
+    notify: normalizeNotifyConfig(raw.notify),
   };
 }
 
@@ -135,6 +138,7 @@ function savePersistedConfig(dataDir: string, cfg: GatewayConfig): void {
         trustProxy: cfg.trustProxy,
         desktopViewportWidth: cfg.desktopViewportWidth,
         sessionTtlDays: cfg.sessionTtlDays,
+        notify: cfg.notify,
       },
       null,
       2,
@@ -152,6 +156,35 @@ export function apply(ctx: CordisContextLike, rawConfig: Record<string, unknown>
   const authStore = new AuthStore(config.dataDir);
   const upstream = new DshUpstreamResolver(ctx, config.upstreamUrl);
   const gateway = new RemoteMirrorGateway(config, authStore, upstream, logger);
+  const notifier = new TaskNotificationWatcher(config.notify || normalizeNotifyConfig(undefined), { logger });
+
+  const attachTaskListeners = () => {
+    if (typeof ctx.on !== 'function') return undefined;
+    const offSession = ctx.on('session/event', (session, event) => {
+      notifier.handleSessionEvent(session, event);
+    });
+    const offStatus = ctx.on('agent/status', (payload) => {
+      notifier.handleAgentStatus(payload);
+    });
+    return () => {
+      try {
+        if (typeof offSession === 'function') offSession();
+      } catch {
+        // ignore
+      }
+      try {
+        if (typeof offStatus === 'function') offStatus();
+      } catch {
+        // ignore
+      }
+    };
+  };
+
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(attachTaskListeners, 'dsh-remote-mirror: task notification listeners');
+  } else {
+    attachTaskListeners();
+  }
 
   const startGateway = async () => {
     if (!config.enabled) return;
@@ -188,6 +221,7 @@ export function apply(ctx: CordisContextLike, rawConfig: Record<string, unknown>
 
           try {
             if (req.method === 'GET' && subPath === '/status') {
+              const notifyCfg = config.notify || normalizeNotifyConfig(undefined);
               sendJson(res, 200, {
                 ok: true,
                 status: gateway.getStatus(),
@@ -206,6 +240,18 @@ export function apply(ctx: CordisContextLike, rawConfig: Record<string, unknown>
                   desktopViewportWidth: config.desktopViewportWidth,
                   sessionTtlDays: config.sessionTtlDays,
                 },
+                notify: {
+                  enabled: notifyCfg.enabled,
+                  provider: notifyCfg.provider,
+                  url: notifyCfg.url,
+                  hasSecret: Boolean(notifyCfg.secret),
+                  onCompleted: notifyCfg.onCompleted,
+                  onFailed: notifyCfg.onFailed,
+                  onApproval: notifyCfg.onApproval,
+                  minDurationSec: notifyCfg.minDurationSec,
+                  clickUrl: notifyCfg.clickUrl || '',
+                },
+                notifyStatus: notifier.getRuntimeStatus(),
                 sessions: authStore.listSessions(),
               });
               return;
@@ -258,19 +304,80 @@ export function apply(ctx: CordisContextLike, rawConfig: Record<string, unknown>
               const label = typeof body.label === 'string' && body.label.trim() ? body.label.trim() : 'iPhone';
               const ticket = authStore.createPairingTicket(label);
               const status = gateway.getStatus();
-              const baseUrl =
-                (typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim().replace(/\/+$/, '') : '') ||
-                status.publicUrls[0] ||
-                `${status.protocol}://127.0.0.1:${status.port}`;
-              const pairUrl = `${baseUrl}/__auth/pair?t=${encodeURIComponent(ticket.token)}`;
-              const qrDataUrl = await QRCode.toDataURL(pairUrl, { width: 260, margin: 1 });
+              const explicitBase =
+                typeof body.baseUrl === 'string' && body.baseUrl.trim() ? body.baseUrl.trim().replace(/\/+$/, '') : '';
+              const candidates = [explicitBase, ...status.publicUrls]
+                .map((u) => u.trim().replace(/\/+$/, ''))
+                .filter((u) => /^https?:\/\//i.test(u));
+              const deduped: string[] = [];
+              const seen = new Set<string>();
+              for (const u of candidates) {
+                const k = u.toLowerCase();
+                if (!seen.has(k)) {
+                  seen.add(k);
+                  deduped.push(u);
+                }
+                if (deduped.length >= 3) break;
+              }
+              const baseUrl = deduped[0] || `${status.protocol}://127.0.0.1:${status.port}`;
+              const extraUrls = deduped.slice(1, 3);
+              const pcHost = hostname().trim().slice(0, 48);
+              const params = new URLSearchParams({ t: ticket.token });
+              if (extraUrls.length > 0) {
+                params.set('alts', extraUrls.join(','));
+              }
+              if (pcHost) {
+                params.set('host', pcHost);
+              }
+              const pairUrl = `${baseUrl}/__auth/pair?${params.toString()}`;
+              const qrDataUrl = await QRCode.toDataURL(pairUrl, { width: 280, margin: 1 });
               sendJson(res, 200, {
                 ok: true,
                 pin: ticket.pin,
                 pairUrl,
+                bundledUrls: [baseUrl, ...extraUrls],
+                pcName: pcHost,
                 qrDataUrl,
                 expiresAt: ticket.expiresAt,
               });
+              return;
+            }
+
+            if (req.method === 'POST' && subPath === '/notify/config') {
+              const body = await readBody(req);
+              const nextNotify = normalizeNotifyConfig(body, config.notify?.secret);
+              config = { ...config, notify: nextNotify };
+              savePersistedConfig(config.dataDir || DEFAULT_DATA_DIR, config);
+              notifier.updateConfig(nextNotify);
+              sendJson(res, 200, {
+                ok: true,
+                notify: {
+                  enabled: nextNotify.enabled,
+                  provider: nextNotify.provider,
+                  url: nextNotify.url,
+                  hasSecret: Boolean(nextNotify.secret),
+                  onCompleted: nextNotify.onCompleted,
+                  onFailed: nextNotify.onFailed,
+                  onApproval: nextNotify.onApproval,
+                  minDurationSec: nextNotify.minDurationSec,
+                  clickUrl: nextNotify.clickUrl || '',
+                },
+                notifyStatus: notifier.getRuntimeStatus(),
+              });
+              return;
+            }
+
+            if (req.method === 'POST' && subPath === '/notify/test') {
+              const body = await readBody(req);
+              if (body && typeof body.url === 'string' && body.url.trim()) {
+                const tempCfg = normalizeNotifyConfig(body, config.notify?.secret);
+                const tempWatcher = new TaskNotificationWatcher(tempCfg, { logger });
+                await tempWatcher.sendTest();
+                sendJson(res, 200, { ok: true, notifyStatus: tempWatcher.getRuntimeStatus() });
+              } else {
+                await notifier.sendTest();
+                sendJson(res, 200, { ok: true, notifyStatus: notifier.getRuntimeStatus() });
+              }
               return;
             }
 
@@ -338,10 +445,11 @@ export function apply(ctx: CordisContextLike, rawConfig: Record<string, unknown>
 
   if (typeof ctx.on === 'function') {
     ctx.on('dispose', async () => {
+      notifier.dispose();
       await gateway.stop();
     });
   }
 }
 
-export { AuthStore, DshUpstreamResolver, RemoteMirrorGateway };
+export { AuthStore, DshUpstreamResolver, RemoteMirrorGateway, TaskNotificationWatcher };
 export type { GatewayConfig };
