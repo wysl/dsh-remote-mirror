@@ -49,29 +49,29 @@ window.__ModuleLoader__.load({
           }[tone]
         : {
             success: {
-              color: '#15803d',
-              bg: 'rgba(22, 163, 74, 0.18)',
-              border: 'rgba(22, 163, 74, 0.48)',
+              color: 'var(--dsw-alias-state-success-primary, #22c55e)',
+              bg: 'rgba(34, 197, 94, 0.16)',
+              border: 'rgba(34, 197, 94, 0.5)',
             },
             danger: {
-              color: '#dc2626',
-              bg: 'rgba(220, 38, 38, 0.16)',
-              border: 'rgba(220, 38, 38, 0.45)',
+              color: 'var(--dsw-alias-state-error-primary, #f87171)',
+              bg: 'rgba(239, 68, 68, 0.16)',
+              border: 'rgba(239, 68, 68, 0.5)',
             },
             warn: {
-              color: '#b45309',
-              bg: 'rgba(217, 119, 6, 0.18)',
-              border: 'rgba(217, 119, 6, 0.48)',
+              color: 'var(--dsw-alias-state-warn-primary, #f59e0b)',
+              bg: 'rgba(245, 158, 11, 0.18)',
+              border: 'rgba(245, 158, 11, 0.52)',
             },
             brand: {
-              color: '#1d4ed8',
-              bg: 'rgba(37, 99, 235, 0.16)',
-              border: 'rgba(37, 99, 235, 0.45)',
+              color: 'var(--dsw-alias-label-primary, inherit)',
+              bg: 'rgba(59, 130, 246, 0.16)',
+              border: 'var(--dsw-alias-brand-primary, #3b82f6)',
             },
             neutral: {
-              color: 'var(--dsw-alias-label-primary, #334155)',
-              bg: 'rgba(100, 116, 139, 0.16)',
-              border: 'rgba(100, 116, 139, 0.42)',
+              color: 'var(--dsw-alias-label-primary, inherit)',
+              bg: 'rgba(148, 163, 184, 0.18)',
+              border: 'rgba(148, 163, 184, 0.45)',
             },
           }[tone];
 
@@ -112,7 +112,9 @@ window.__ModuleLoader__.load({
             style: {
               fontSize: 12.5,
               fontWeight: 700,
-              color: checked ? '#16a34a' : 'var(--dsw-alias-label-secondary, #64748b)',
+              color: checked
+                ? 'var(--dsw-alias-state-success-primary, #22c55e)'
+                : 'var(--dsw-alias-label-secondary, #94a3b8)',
             },
           },
           checked ? '已开启' : '已关闭'
@@ -293,9 +295,9 @@ window.__ModuleLoader__.load({
         fontSize: 13,
         fontWeight: 600,
         borderRadius: 'var(--dsw-radius-sm, 8px)',
-        border: '1.5px solid rgba(37, 99, 235, 0.45)',
-        background: 'rgba(37, 99, 235, 0.1)',
-        color: '#2563eb',
+        border: '1.5px solid var(--dsw-alias-brand-primary, #3b82f6)',
+        background: 'rgba(59, 130, 246, 0.16)',
+        color: 'var(--dsw-alias-label-primary, inherit)',
         cursor: 'pointer',
         display: 'inline-flex',
         alignItems: 'center',
@@ -307,9 +309,9 @@ window.__ModuleLoader__.load({
         fontSize: 13,
         fontWeight: 600,
         borderRadius: 'var(--dsw-radius-sm, 8px)',
-        border: '1.5px solid rgba(220, 38, 38, 0.5)',
-        background: 'rgba(220, 38, 38, 0.12)',
-        color: '#dc2626',
+        border: '1.5px solid rgba(239, 68, 68, 0.58)',
+        background: 'rgba(239, 68, 68, 0.16)',
+        color: 'var(--dsw-alias-state-error-primary, #f87171)',
         cursor: 'pointer',
         display: 'inline-flex',
         alignItems: 'center',
